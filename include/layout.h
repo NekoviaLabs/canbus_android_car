@@ -1,0 +1,12 @@
+#pragma once
+#include <stdint.h>
+#define FLASH_START 0x08000000u
+#define APP_START 0x08002000u
+#define META_START 0x0800FC00u
+#define APP_CAPACITY (META_START - APP_START)
+#define PAGE_BYTES 1024u
+#define IMAGE_MAGIC 0x43414E31u
+#define BOOT_REQUEST 0xB007u
+#define SRAM_START 0x20000000u
+#define SRAM_END 0x20005000u
+#define UPDATE_BAUD 115200u

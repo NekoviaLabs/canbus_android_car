@@ -1,0 +1,209 @@
+#include <Arduino.h>
+#include <stm32f1xx_hal_can.h>
+#include "layout.h"
+#include "codec.h"
+#ifdef FW_TEST_BUILD
+#define FW_VERSION "0.1.1"
+#else
+#define FW_VERSION "0.1.0"
+#endif
+
+static CAN_HandleTypeDef canHandle;
+static bool canReady;
+static bool canKeyActive;
+static uint8_t tempFrame[12] = {0x2e,0x29,8};
+static bool tempSent;
+static uint32_t framesReceived, framesShort, rxHeadBytes;
+static char usbLine[40];
+static unsigned usbLen;
+static bool usbOverflow;
+
+// CAN and analog translation from LANDROVERCanV004, no CAN transmission.
+static void sendFrame(uint8_t *frame) {
+    size_t n = frame[2] + 3;
+    frame[n] = head_checksum(frame + 1, n - 1);
+    Serial2.write(frame, n + 1);
+}
+static void key(uint8_t code, uint8_t state) {
+    uint8_t frame[] = {0x2e,0x20,2,code,state,0};
+    sendFrame(frame);
+}
+static void releaseCanKey() {
+    if (canKeyActive) key(0,0);
+    canKeyActive = false;
+}
+static void handleCan(uint32_t id, const uint8_t *d, uint32_t n) {
+    if (id == 0x4ac) {
+        if (n < 7) { ++framesShort; return; }
+        static const uint8_t indexes[] = {1,5,4,3,2,0,6};
+        static const uint8_t offsets[] = {0x10,0x11,0x12,0x16,0x17,0x18,0x28};
+        for (unsigned i = 0; i < sizeof(indexes); ++i) {
+            uint8_t value = d[indexes[i]];
+            if (!value) continue;
+            uint8_t code = value + offsets[i];
+            switch (value) {
+                case 1: case 4: case 0x10: case 0x40:
+                    key(code,0x10); canKeyActive = true; break;
+                case 2: case 8: case 0x20: case 0x80:
+                    code -= value / 2;
+                    key(code,0x20); key(code,0x30); canKeyActive = true; break;
+                default: break;
+            }
+            return;
+        }
+        releaseCanKey();
+    } else if (id == 0x3c8) {
+        if (n < 2) { ++framesShort; return; }
+        if (d[1] == 0) releaseCanKey();
+        else if (d[1] == 0x10) {
+            if (n < 4) { ++framesShort; return; }
+            if (d[3] == 0x80) { key(1,1); canKeyActive = true; }
+            else if (d[3] == 0x7e) { key(2,1); canKeyActive = true; }
+        }
+        // The original unreachable Data[5] block is archived, not enabled
+        // until its meaning and interaction with the release frame are tested.
+    } else if (id == 0x558) {
+        if (n < 3) { ++framesShort; return; }
+        uint8_t encoded = static_cast<uint8_t>(static_cast<int>(d[2]) - 40);
+        if (!tempSent || tempFrame[8] != encoded) {
+            tempFrame[8] = encoded; tempSent = true;
+            sendFrame(tempFrame);
+        }
+    }
+}
+static bool initCan() {
+    __HAL_RCC_AFIO_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_CAN1_CLK_ENABLE();
+    __HAL_AFIO_REMAP_CAN1_2();
+    GPIO_InitTypeDef gpio{};
+    gpio.Pin = GPIO_PIN_8;
+    gpio.Mode = GPIO_MODE_INPUT; gpio.Pull = GPIO_PULLUP;
+    HAL_GPIO_Init(GPIOB, &gpio);
+    gpio.Pin = GPIO_PIN_9; gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Speed = GPIO_SPEED_FREQ_HIGH; gpio.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOB, &gpio);
+    uint32_t pclk = HAL_RCC_GetPCLK1Freq();
+    if (pclk % (125000u * 16u)) return false;
+    canHandle.Instance = CAN1;
+    canHandle.Init.Prescaler = pclk / (125000u * 16u);
+    canHandle.Init.Mode = CAN_MODE_SILENT; // no ACK or dominant transmission
+    canHandle.Init.SyncJumpWidth = CAN_SJW_1TQ;
+    canHandle.Init.TimeSeg1 = CAN_BS1_13TQ;
+    canHandle.Init.TimeSeg2 = CAN_BS2_2TQ;
+    canHandle.Init.AutoBusOff = ENABLE;
+    canHandle.Init.AutoRetransmission = DISABLE;
+    if (HAL_CAN_Init(&canHandle) != HAL_OK) return false;
+    CAN_FilterTypeDef filter{};
+    filter.FilterBank = 0;
+    filter.FilterMode = CAN_FILTERMODE_IDMASK;
+    filter.FilterScale = CAN_FILTERSCALE_32BIT;
+    filter.FilterFIFOAssignment = CAN_RX_FIFO0;
+    filter.FilterActivation = ENABLE;
+    filter.SlaveStartFilterBank = 14;
+    static const uint16_t ids[] = {0x4ac,0x3c8,0x558};
+    filter.FilterMaskIdHigh = 0xffe0;
+    filter.FilterMaskIdLow = 0x0006; // standard data frames only
+    for (unsigned i=0; i<sizeof(ids)/sizeof(*ids); ++i) {
+        filter.FilterBank=i; filter.FilterIdHigh=ids[i]<<5;
+        if (HAL_CAN_ConfigFilter(&canHandle, &filter) != HAL_OK) return false;
+    }
+    return HAL_CAN_Start(&canHandle) == HAL_OK;
+}
+static void pollCan() {
+    if (!canReady) return;
+    for (unsigned i=0; i<8 && HAL_CAN_GetRxFifoFillLevel(&canHandle,CAN_RX_FIFO0); ++i) {
+        CAN_RxHeaderTypeDef h{};
+        uint8_t data[8]{};
+        if (HAL_CAN_GetRxMessage(&canHandle,CAN_RX_FIFO0,&h,data) != HAL_OK) break;
+        ++framesReceived;
+        if (h.IDE == CAN_ID_STD && h.RTR == CAN_RTR_DATA && h.DLC <= 8)
+            handleCan(h.StdId,data,h.DLC);
+    }
+}
+struct AnalogKey { uint16_t center; uint8_t code; };
+static const AnalogKey analogKeys[] = {
+    {2190,1},{1840,2},{2935,6},{3310,0x23},{2560,0x10}
+};
+static int analogCandidate = -1, analogStable = -1;
+static uint32_t candidateSince, pressedAt, lastRepeat, lastSample;
+static bool held, pendingRelease;
+static uint32_t releaseAt;
+static int adcValue;
+static void analogEvent(int index, bool repeat) {
+    uint8_t code = analogKeys[index].code;
+    key(code,1);
+    if (repeat && code == 0x23) { key(code,0x10); key(code,0x20); }
+}
+static void pollAnalog() {
+    uint32_t now = millis();
+    if (pendingRelease && now - releaseAt >= 60) { key(0,0); pendingRelease=false; }
+    if (now - lastSample < 5) return;
+    lastSample=now; adcValue=analogRead(PB1);
+    int match=-1;
+    for (unsigned i=0; i<sizeof(analogKeys)/sizeof(*analogKeys); ++i) {
+        int diff = adcValue - analogKeys[i].center;
+        if (diff > -100 && diff < 100) { match=i; break; }
+    }
+    if (match != analogCandidate) { analogCandidate=match; candidateSince=now; }
+    if (analogCandidate != analogStable && now-candidateSince>=90) {
+        if (analogStable>=0) {
+            if (!held) { analogEvent(analogStable,false); pendingRelease=true; releaseAt=now; }
+            else key(0,0);
+        }
+        analogStable=analogCandidate; pressedAt=lastRepeat=now; held=false;
+    }
+    if (analogStable>=0 && analogCandidate==analogStable &&
+        now-pressedAt>=500 && now-lastRepeat>=150 &&
+        analogKeys[analogStable].code!=0x10) {
+        analogEvent(analogStable,true); held=true; lastRepeat=now;
+    }
+}
+static void requestBoot() {
+    // Stop all application-side bus processing before resetting.
+    if (canReady) HAL_CAN_Stop(&canHandle);
+    Serial1.println("OK RESET"); Serial1.flush(); Serial2.flush();
+    __HAL_RCC_PWR_CLK_ENABLE(); __HAL_RCC_BKP_CLK_ENABLE();
+    PWR->CR |= PWR_CR_DBP;
+    BKP->DR1 = BOOT_REQUEST;
+    __DSB(); NVIC_SystemReset();
+}
+static void handleUsb(const char *line) {
+    if (!strcmp(line,"HELLO") || !strcmp(line,"INFO"))
+        Serial1.println("APP F103C8 " FW_VERSION);
+    else if (!strcmp(line,"BOOT F103C8")) requestBoot();
+    else if (!strcmp(line,"STATUS")) {
+        Serial1.print("CAN "); Serial1.print(canReady ? "SILENT" : "ERROR");
+        Serial1.print(" RX="); Serial1.print(framesReceived);
+        Serial1.print(" SHORT="); Serial1.print(framesShort);
+        Serial1.print(" ADC="); Serial1.print(adcValue);
+        Serial1.print(" HU_RX_BYTES="); Serial1.println(rxHeadBytes);
+    } else Serial1.println("ERR COMMAND");
+}
+static void pollUsb() {
+    for (unsigned i=0; i<64 && Serial1.available(); ++i) {
+        char c=Serial1.read();
+        if (c=='\r') continue;
+        if (c=='\n') {
+            if (!usbOverflow) { usbLine[usbLen]=0; handleUsb(usbLine); }
+            else Serial1.println("ERR LENGTH");
+            usbOverflow=false; usbLen=0;
+        } else if (c < 32 || c > 126 || usbLen>=sizeof(usbLine)-1) usbOverflow=true;
+        else if (!usbOverflow) usbLine[usbLen++]=c;
+    }
+}
+void setup() {
+    SCB->VTOR = APP_START;
+    pinMode(PC13,OUTPUT); digitalWrite(PC13,HIGH);
+    pinMode(PB1,INPUT_ANALOG); analogReadResolution(12);
+    Serial1.setRx(PA10); Serial1.setTx(PA9); Serial1.begin(UPDATE_BAUD);
+    Serial2.setRx(PA3); Serial2.setTx(PA2); Serial2.begin(38400);
+    canReady=initCan();
+    digitalWrite(PC13,canReady ? LOW : HIGH);
+    Serial1.println("READY APP F103C8 " FW_VERSION);
+}
+void loop() {
+    pollUsb(); pollCan(); pollAnalog();
+    // Receive-only count; do not interpret unknown head unit commands.
+    for (unsigned i=0; i<32 && Serial2.available(); ++i) { Serial2.read(); ++rxHeadBytes; }
+}

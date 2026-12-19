@@ -1,0 +1,27 @@
+name: Firmware build
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - run: gcc -Wall -Wextra -Werror -Iinclude tests/test_codec.c -o /tmp/test_codec && /tmp/test_codec
+      - run: pio run -e bootloader -e app -e app_test
+      - run: |
+          python tools/image.py --boot .pio/build/bootloader/firmware.bin --app .pio/build/app/firmware.bin --out dist/factory-0.1.0.bin
+          python tools/image.py --app .pio/build/app/firmware.bin --out dist/update-0.1.0.canfw
+          python tools/image.py --app .pio/build/app_test/firmware.bin --out dist/update-0.1.1.canfw
+      - uses: actions/upload-artifact@v4
+        with:
+          name: STM32F103C8-bench
+          path: dist/
+          if-no-files-found: error
