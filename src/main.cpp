@@ -2,11 +2,9 @@
 #include <stm32f1xx_hal_can.h>
 #include "layout.h"
 #include "codec.h"
-#ifdef FW_TEST_BUILD
-#define FW_VERSION "0.1.1"
-#else
-#define FW_VERSION "0.1.0"
-#endif
+#include "key_config.h"
+#include "key_store.h"
+#define FW_VERSION "0.2.0"
 
 static CAN_HandleTypeDef canHandle;
 static bool canReady;
@@ -14,7 +12,7 @@ static bool canKeyActive;
 static uint8_t tempFrame[12] = {0x2e,0x29,8};
 static bool tempSent;
 static uint32_t framesReceived, framesShort, rxHeadBytes;
-static char usbLine[40];
+static char usbLine[96];
 static unsigned usbLen;
 static bool usbOverflow;
 
@@ -121,45 +119,109 @@ static void pollCan() {
             handleCan(h.StdId,data,h.DLC);
     }
 }
-struct AnalogKey { uint16_t center; uint8_t code; };
-static const AnalogKey analogKeys[] = {
-    {2190,1},{1840,2},{2935,6},{3310,0x23},{2560,0x10}
-};
-static int analogCandidate = -1, analogStable = -1;
-static uint32_t candidateSince, pressedAt, lastRepeat, lastSample;
-static bool held, pendingRelease;
-static uint32_t releaseAt;
-static int adcValue;
-static void analogEvent(int index, bool repeat) {
-    uint8_t code = analogKeys[index].code;
+static KeyConfig cfg, staged;
+static KeyMachine keyMachine;
+static bool learning, editActive;
+static uint32_t learnActivity, lastSample;
+static uint16_t adc[2], history[2][3];
+static unsigned samplePos;
+static bool adcReady;
+static void analogEmit(int index,KeyEvent event) {
+    if (event==KeyEvent::Release) { key(0,0); return; }
+    uint8_t code=cfg.bindings[index].code;
     key(code,1);
-    if (repeat && code == 0x23) { key(code,0x10); key(code,0x20); }
+    // Original held Next protocol. Volume uses immediate press and repeat.
+    if (event==KeyEvent::Repeat && code==0x23) {key(code,0x10);key(code,0x20);}
+}
+static void leaveLearn() {
+    keyMachine.reset(analogEmit);
+    learning=false; editActive=false;
+}
+static void startLearn() {
+    keyMachine.reset(analogEmit);
+    learning=true; learnActivity=millis();
 }
 static void pollAnalog() {
-    uint32_t now = millis();
-    if (pendingRelease && now - releaseAt >= 60) { key(0,0); pendingRelease=false; }
-    if (now - lastSample < 5) return;
-    lastSample=now; adcValue=analogRead(PB1);
-    int match=-1;
-    for (unsigned i=0; i<sizeof(analogKeys)/sizeof(*analogKeys); ++i) {
-        int diff = adcValue - analogKeys[i].center;
-        if (diff > -100 && diff < 100) { match=i; break; }
+    uint32_t now=millis();
+    if ((learning || editActive) && now-learnActivity>=60000u) leaveLearn();
+    if (now-lastSample<5) return;
+    lastSample=now;
+    // The resistor inputs are high impedance; discard a conversion after switching channel.
+    (void)analogRead(PB1); uint16_t a=analogRead(PB1);
+    (void)analogRead(PB0); uint16_t b=analogRead(PB0);
+    if (!adcReady) {
+        for (unsigned i=0;i<3;++i) {history[0][i]=a;history[1][i]=b;}
+        adcReady=true;
     }
-    if (match != analogCandidate) { analogCandidate=match; candidateSince=now; }
-    if (analogCandidate != analogStable && now-candidateSince>=90) {
-        if (analogStable>=0) {
-            if (!held) { analogEvent(analogStable,false); pendingRelease=true; releaseAt=now; }
-            else key(0,0);
+    history[0][samplePos]=a; history[1][samplePos]=b; samplePos=(samplePos+1)%3;
+    adc[0]=median3(history[0][0],history[0][1],history[0][2]);
+    adc[1]=median3(history[1][0],history[1][1],history[1][2]);
+    if (!learning) keyMachine.poll(now,matchKey(cfg,adc[0],adc[1]),cfg,analogEmit);
+}
+static bool parseNumbers(const char *p,uint16_t *out,unsigned count) {
+    for (unsigned i=0;i<count;++i) {
+        if (*p<'0'||*p>'9') return false;
+        uint32_t v=0;
+        do {
+            v=v*10+(*p++-'0'); if (v>65535) return false;
+        } while (*p>='0'&&*p<='9');
+        out[i]=(uint16_t)v;
+        if (i+1<count && *p++!=' ') return false;
+    }
+    return *p==0;
+}
+static void printConfig() {
+    Serial1.print("CFG 1 "); Serial1.print(cfg.enabledMask); Serial1.print(' ');
+    Serial1.print(cfg.debounceMs); Serial1.print(' '); Serial1.print(cfg.holdMs);
+    Serial1.print(' '); Serial1.println(cfg.repeatMs);
+    for (unsigned i=0;i<KEY_SLOTS;++i) {
+        const auto &k=cfg.bindings[i];
+        Serial1.print("KEY "); Serial1.print(i); Serial1.print(' ');
+        Serial1.print(k.channel); Serial1.print(' '); Serial1.print(k.code); Serial1.print(' ');
+        Serial1.print(k.center); Serial1.print(' '); Serial1.print(k.tolerance); Serial1.print(' ');
+        Serial1.println(k.repeat);
+    }
+    Serial1.println("OK GET");
+}
+static void handleKeyCommand(const char *line) {
+    if (!strcmp(line,"KEY GET")) {printConfig();return;}
+    if (!strcmp(line,"KEY ADC")) {
+        if (learning || editActive) learnActivity=millis();
+        Serial1.print("ADC ");Serial1.print(adc[0]);Serial1.print(' ');Serial1.println(adc[1]);return;
+    }
+    if (!strcmp(line,"KEY LEARN 1")) {startLearn();Serial1.println("OK");return;}
+    if (!strcmp(line,"KEY LEARN 0") || !strcmp(line,"KEY CANCEL")) {
+        leaveLearn();Serial1.println("OK");return;
+    }
+    if (!strcmp(line,"KEY BEGIN")) {
+        staged=cfg; editActive=true; startLearn();Serial1.println("OK");return;
+    }
+    if (!editActive) {Serial1.println("ERR KEY BEGIN");return;}
+    learnActivity=millis();
+    uint16_t v[6];
+    if (!strncmp(line,"KEY GLOBAL ",11) && parseNumbers(line+11,v,4)) {
+        if (v[0]>3 || v[1]<5 || v[1]>150 || v[2]<100 || v[2]>2000 || v[3]<50 || v[3]>1000) {
+            Serial1.println("ERR KEY RANGE");return;
         }
-        analogStable=analogCandidate; pressedAt=lastRepeat=now; held=false;
+        staged.enabledMask=v[0];staged.debounceMs=v[1];staged.holdMs=v[2];staged.repeatMs=v[3];
+        Serial1.println("OK");return;
     }
-    if (analogStable>=0 && analogCandidate==analogStable &&
-        now-pressedAt>=500 && now-lastRepeat>=150 &&
-        analogKeys[analogStable].code!=0x10) {
-        analogEvent(analogStable,true); held=true; lastRepeat=now;
+    if (!strncmp(line,"KEY SET ",8) && parseNumbers(line+8,v,6)) {
+        if (v[0]>=KEY_SLOTS || v[1]<1 || v[1]>2 || v[2]>255 || !knownCode(v[2]) ||
+            v[3]>4095 || v[4]<5 || v[4]>500 || v[5]>1) {Serial1.println("ERR KEY RANGE");return;}
+        staged.bindings[v[0]]={v[3],v[4],(uint8_t)v[1],(uint8_t)v[2],(uint8_t)v[5],0};
+        Serial1.println("OK");return;
     }
+    if (!strcmp(line,"KEY SAVE")) {
+        const char *error=validateKeyConfig(staged);
+        if (error) {Serial1.print("ERR KEY ");Serial1.println(error);return;}
+        if (!saveKeyConfig(staged)) {Serial1.println("ERR KEY FLASH");return;}
+        leaveLearn(); cfg=staged; Serial1.println("OK SAVE");return;
+    }
+    Serial1.println("ERR KEY COMMAND");
 }
 static void requestBoot() {
+    leaveLearn();
     // Stop all application-side bus processing before resetting.
     if (canReady) HAL_CAN_Stop(&canHandle);
     Serial1.println("OK RESET"); Serial1.flush(); Serial2.flush();
@@ -172,11 +234,13 @@ static void handleUsb(const char *line) {
     if (!strcmp(line,"HELLO") || !strcmp(line,"INFO"))
         Serial1.println("APP F103C8 " FW_VERSION);
     else if (!strcmp(line,"BOOT F103C8")) requestBoot();
+    else if (!strncmp(line,"KEY ",4)) handleKeyCommand(line);
     else if (!strcmp(line,"STATUS")) {
         Serial1.print("CAN "); Serial1.print(canReady ? "SILENT" : "ERROR");
         Serial1.print(" RX="); Serial1.print(framesReceived);
         Serial1.print(" SHORT="); Serial1.print(framesShort);
-        Serial1.print(" ADC="); Serial1.print(adcValue);
+        Serial1.print(" ADC="); Serial1.print(adc[0]);
+        Serial1.print(" ADC2="); Serial1.print(adc[1]);
         Serial1.print(" HU_RX_BYTES="); Serial1.println(rxHeadBytes);
     } else Serial1.println("ERR COMMAND");
 }
@@ -195,7 +259,8 @@ static void pollUsb() {
 void setup() {
     SCB->VTOR = APP_START;
     pinMode(PC13,OUTPUT); digitalWrite(PC13,HIGH);
-    pinMode(PB1,INPUT_ANALOG); analogReadResolution(12);
+    pinMode(PB1,INPUT_ANALOG); pinMode(PB0,INPUT_ANALOG); analogReadResolution(12);
+    loadKeyConfig(cfg);
     Serial1.setRx(PA10); Serial1.setTx(PA9); Serial1.begin(UPDATE_BAUD);
     Serial2.setRx(PA3); Serial2.setTx(PA2); Serial2.begin(38400);
     canReady=initCan();

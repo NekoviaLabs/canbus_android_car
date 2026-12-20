@@ -3,3 +3,6 @@
 __pycache__/
 dist/
 *.pyc
+android/.gradle/
+android/local.properties
+android/**/build/

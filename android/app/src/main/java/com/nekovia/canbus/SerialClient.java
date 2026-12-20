@@ -1,0 +1,108 @@
+package com.nekovia.canbus;
+import java.io.IOException;
+import java.util.Locale;
+
+final class SerialClient {
+    interface Match { boolean test(String s); }
+    interface Progress { void accept(int value); }
+    interface Link extends AutoCloseable {
+        void send(String line) throws IOException;
+        String readLine(long deadlineNs) throws IOException;
+        void clear() throws IOException;
+        void close() throws IOException;
+    }
+    final Link link;
+    SerialClient(Link link){this.link=link;}
+    private String await(Match match,int timeoutMs) throws IOException {
+        long end=System.nanoTime()+timeoutMs*1000000L;
+        while(System.nanoTime()<end){
+            String line=link.readLine(end);
+            if(line==null)break;
+            if(line.startsWith("ERR "))throw new IOException(line);
+            if(match.test(line))return line;
+        }
+        throw new IOException("Нет ответа адаптера");
+    }
+    private String command(String input,Match match,int ms)throws IOException{
+        link.send(input);return await(match,ms);
+    }
+    private void ok(String input)throws IOException{command(input,"OK"::equals,3000);}
+    String hello()throws IOException {
+        link.clear();
+        return command("HELLO",s->s.startsWith("APP F103C8 ")||s.equals("BOOT F103C8 1"),4000);
+    }
+    String status() throws IOException {
+        return command("STATUS",s->s.startsWith("CAN "),2000);
+    }
+    void learn(boolean enabled)throws IOException {ok("KEY LEARN "+(enabled?"1":"0"));}
+    int[] adc()throws IOException{
+        String[] parts=command("KEY ADC",s->s.startsWith("ADC "),1500).split(" ");
+        if(parts.length!=3)throw new IOException("Неверный ответ АЦП");
+        try {
+            int a=Integer.parseInt(parts[1]),b=Integer.parseInt(parts[2]);
+            if(a<0||a>4095||b<0||b>4095)throw new NumberFormatException();
+            return new int[]{a,b};
+        }catch(NumberFormatException ex){throw new IOException("Неверные данные АЦП",ex);}
+    }
+    KeyProfile getKeys()throws IOException {
+        link.send("KEY GET");
+        KeyProfile p=new KeyProfile();
+        try {
+            String[] h=await(s->s.startsWith("CFG "),3000).split(" ");
+            if(h.length!=6||!h[1].equals("1"))throw new IOException("Несовместимая схема настроек");
+            p.mask=Integer.parseInt(h[2]);p.debounce=Integer.parseInt(h[3]);
+            p.hold=Integer.parseInt(h[4]);p.repeat=Integer.parseInt(h[5]);
+            boolean[] seen=new boolean[KeyProfile.COUNT];
+            for(int i=0;i<KeyProfile.COUNT;i++){
+                String[] a=await(s->s.startsWith("KEY "),3000).split(" ");
+                if(a.length!=7)throw new IOException("Неверная строка настроек");
+                int slot=Integer.parseInt(a[1]);
+                if(slot<0||slot>=seen.length||seen[slot])throw new IOException("Повтор/ошибка слота");
+                seen[slot]=true;
+                p.keys[slot]=new KeyProfile.Binding(Integer.parseInt(a[2]),Integer.parseInt(a[3]),
+                    Integer.parseInt(a[4]),Integer.parseInt(a[5]),Integer.parseInt(a[6]));
+            }
+            await("OK GET"::equals,3000);p.validate();
+            return p;
+        }catch(IllegalArgumentException ex){throw new IOException("Некорректные настройки адаптера",ex);}
+    }
+    void saveKeys(KeyProfile p)throws IOException{
+        p.validate();ok("KEY BEGIN");
+        try {
+            ok(String.format(Locale.US,"KEY GLOBAL %d %d %d %d",p.mask,p.debounce,p.hold,p.repeat));
+            for(int i=0;i<KeyProfile.COUNT;i++){
+                KeyProfile.Binding k=p.keys[i];
+                ok(String.format(Locale.US,"KEY SET %d %d %d %d %d %d",i,k.channel,k.code,k.center,k.tolerance,k.repeat));
+            }
+            command("KEY SAVE","OK SAVE"::equals,5000);
+        }catch(IOException ex){
+            try{ok("KEY CANCEL");}catch(IOException ignored){}
+            throw ex;
+        }
+    }
+    String update(FirmwareImage firmware,Progress progress)throws IOException,InterruptedException{
+        String before=hello();
+        if(before.startsWith("APP ")){
+            command("BOOT F103C8","OK RESET"::equals,4000);
+            Thread.sleep(500);
+            if(!hello().equals("BOOT F103C8 1"))throw new IOException("Не удалось войти в загрузчик");
+        }
+        progress.accept(0);
+        command(String.format(Locale.US,"BEGIN F103C8 %X %08X",firmware.data.length,firmware.crc),"OK"::equals,20000);
+        for(int offset=0;offset<firmware.data.length;offset+=128){
+            int n=Math.min(128,firmware.data.length-offset);
+            StringBuilder b=new StringBuilder(n*2);
+            for(int i=0;i<n;i++) {
+                int v=firmware.data[offset+i]&255;b.append("0123456789ABCDEF".charAt(v>>4));b.append("0123456789ABCDEF".charAt(v&15));
+            }
+            command("DATA "+Integer.toHexString(offset)+" "+b,"OK"::equals,5000);
+            progress.accept((offset+n)*95/firmware.data.length);
+        }
+        command("END","OK"::equals,10000);
+        command("RUN","OK"::equals,4000);
+        Thread.sleep(3000);
+        String result=hello();
+        if(!result.startsWith("APP F103C8 "))throw new IOException("Запись проверена, но приложение не запустилось");
+        progress.accept(100);return result;
+    }
+}

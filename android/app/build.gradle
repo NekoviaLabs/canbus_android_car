@@ -1,0 +1,19 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.nekovia.canbus'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.nekovia.canbus'
+        minSdk 23
+        targetSdk 34
+        versionCode 20
+        versionName '0.2.0-beta.1'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+}
+dependencies {
+    implementation 'com.github.mik3y:usb-serial-for-android:3.11.0'
+}
