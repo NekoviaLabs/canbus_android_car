@@ -43,8 +43,8 @@ public final class MainActivity extends Activity {
     private int tabIndex;
     private TextView headline, connection, diagnostic, adcLabel, updateLabel;
     private LinearLayout root, content;
-    private final View[] screens=new View[3];
-    private final Button[] tabs=new Button[3];
+    private final View[] screens=new View[4];
+    private final Button[] tabs=new Button[4];
     private Button connectButton, disconnectButton, learnButton, readButton, saveButton, firmwareButton, statusButton;
     private CheckBox enable1,enable2;
     private EditText debounce,hold,repeat;
@@ -116,13 +116,14 @@ public final class MainActivity extends Activity {
     }
     private void createUi(){
         root=column();root.setBackgroundColor(BG);root.setPadding(dp(10),dp(6),dp(10),dp(5));
-        headline=label("Nekovia CANBUS",23,ACCENT);root.addView(headline);
+        headline=label("Nekovia CANBUS",23,ACCENT);
+        LinearLayout brand=row();ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.nekovia_canbus);logo.setContentDescription("Nekovia CANBUS");brand.addView(logo,new LinearLayout.LayoutParams(dp(48),dp(48)));brand.addView(headline);root.addView(brand);
         connection=label(deviceInfo,14,MUTED);root.addView(connection);
-        LinearLayout nav=row();String[] names={"Адаптер","Кнопки руля","Обновление"};
-        for(int i=0;i<3;i++){final int ix=i;tabs[i]=button(names[i],()->showTab(ix));weight(nav,tabs[i]);}
+        LinearLayout nav=row();String[] names={"Адаптер","Кнопки руля","Обновление","Поддержка проекта"};
+        for(int i=0;i<tabs.length;i++){final int ix=i;tabs[i]=button(names[i],()->showTab(ix));weight(nav,tabs[i]);}
         root.addView(nav);
         content=column();root.addView(content,new LinearLayout.LayoutParams(-1,0,1));
-        screens[0]=makeHome();screens[1]=makeKeys();screens[2]=makeUpdate();
+        screens[0]=makeHome();screens[1]=makeKeys();screens[2]=makeUpdate();screens[3]=makeSupport();
         for(View v:screens)content.addView(v,new LinearLayout.LayoutParams(-1,-1));
         setContentView(root);showTab(0);refreshButtons();
     }
@@ -177,6 +178,23 @@ public final class MainActivity extends Activity {
         p.addView(label("Не отключайте USB и не закрывайте приложение до появления подтверждённой версии. После сбоя можно повторно выбрать тот же пакет.",14,MUTED));
         return scroll(list);
     }
+    private View makeSupport(){
+        LinearLayout list=column(),p=panel(list);
+        p.addView(label("Поддержка проекта",19,TEXT));
+        TextView thanks=label("Если Nekovia CANBUS оказался полезен, вы можете добровольно поддержать его развитие. Спасибо за поддержку!",16,TEXT);
+        p.addView(thanks);
+        ImageView qr=new ImageView(this);
+        qr.setImageResource(R.drawable.support_qr);
+        qr.setContentDescription("QR-код для поддержки проекта");
+        qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int size=Math.min(dp(280),Math.max(dp(120),getResources().getDisplayMetrics().widthPixels-dp(72)));
+        LinearLayout.LayoutParams qp=new LinearLayout.LayoutParams(size,size);
+        qp.gravity=Gravity.CENTER_HORIZONTAL;qp.topMargin=dp(12);qp.bottomMargin=dp(12);
+        p.addView(qr,qp);
+        TextView hint=label("Отсканируйте QR-код камерой телефона. Поддержка добровольная и не влияет на доступ к функциям.",14,MUTED);
+        hint.setGravity(Gravity.CENTER);p.addView(hint);
+        return scroll(list);
+    }
     private static final class Row{Spinner channel,action;EditText center,tolerance;CheckBox repeats;Button capture;}
     private void showTab(int index){
         if(busy)return;
@@ -184,7 +202,7 @@ public final class MainActivity extends Activity {
             toggleLearn(); // asynchronous exit; flash update is not started while busy
         }
         tabIndex=index;
-        for(int i=0;i<3;i++){screens[i].setVisibility(i==index?View.VISIBLE:View.GONE);tabs[i].setTextColor(i==index?ACCENT:TEXT);}
+        for(int i=0;i<tabs.length;i++){screens[i].setVisibility(i==index?View.VISIBLE:View.GONE);tabs[i].setTextColor(i==index?ACCENT:TEXT);}
         refreshButtons();
     }
     private void setInfo(String s){deviceInfo=s;connection.setText(s);}

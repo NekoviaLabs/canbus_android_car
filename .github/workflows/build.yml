@@ -48,7 +48,7 @@ jobs:
       - run: gradle -p android :app:assembleDebug --no-daemon
       - run: |
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/Nekovia-CANBUS-0.2.0-beta.1.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/Nekovia-CANBUS-0.2.0-beta.2.apk
       - uses: actions/upload-artifact@v4
         with:
           name: Nekovia-CANBUS-Android
