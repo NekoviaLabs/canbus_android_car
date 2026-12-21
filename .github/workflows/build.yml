@@ -2,6 +2,12 @@ name: Firmware and Android build
 on:
   push:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish verified APK and compatible firmware as GitHub release"
+        required: false
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -48,12 +54,85 @@ jobs:
           echo "3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b618414ed  /tmp/canbus-json.jar" | sha256sum -c -
           javac -cp /tmp/canbus-json.jar -d /tmp/canbus-java android/app/src/main/java/com/nekovia/canbus/{FirmwareImage,ReleasePolicy,ReleaseClient}.java tests/ReleaseTest.java
           java -cp /tmp/canbus-java:/tmp/canbus-json.jar com.nekovia.canbus.ReleaseTest
-      - run: gradle -p android :app:assembleDebug --no-daemon
-      - run: |
+      - name: Compile non-debuggable release APK
+        run: gradle -p android :app:assembleRelease --no-daemon
+      - name: Sign release on main with the permanent CANBUS certificate
+        if: github.ref == 'refs/heads/main'
+        env:
+          CANBUS_KEYSTORE_B64: ${{ secrets.CANBUS_KEYSTORE_B64 }}
+          CANBUS_KEYSTORE_PASSWORD: ${{ secrets.CANBUS_KEYSTORE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$CANBUS_KEYSTORE_B64" || -z "$CANBUS_KEYSTORE_PASSWORD" ]]; then echo "CANBUS signing secrets are missing"; exit 1; fi
+          umask 077
+          key="$RUNNER_TEMP/nekovia-canbus-release.p12"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$CANBUS_KEYSTORE_B64" | base64 --decode > "$key"
+          unset CANBUS_KEYSTORE_B64
+          bt="$ANDROID_HOME/build-tools/34.0.0"
+          input=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$bt/aapt" dump badging "$input" > "$RUNNER_TEMP/meta.txt"
+          if grep -Fx application-debuggable "$RUNNER_TEMP/meta.txt"; then echo "Debuggable APK rejected"; exit 1; fi
+          version="$(sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/meta.txt")"
+          code="$(sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p" "$RUNNER_TEMP/meta.txt")"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?$ && "$code" =~ ^[1-9][0-9]*$ ]]
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/Nekovia-CANBUS-22-0.2.0-beta.3.apk
-      - uses: actions/upload-artifact@v4
+          apk="dist/Nekovia-CANBUS-$code-$version.apk"
+          "$bt/zipalign" -f -p 4 "$input" "$RUNNER_TEMP/aligned.apk"
+          "$bt/apksigner" sign --ks "$key" --ks-key-alias nekovia-canbus --ks-pass env:CANBUS_KEYSTORE_PASSWORD --key-pass env:CANBUS_KEYSTORE_PASSWORD --out "$apk" "$RUNNER_TEMP/aligned.apk"
+          unset CANBUS_KEYSTORE_PASSWORD
+          "$bt/apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/signer.txt"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 1314b89c4e0b39473ec53ddd813d21f36f6098344bd1efd408a2417b33be1c08' "$RUNNER_TEMP/signer.txt"
+          "$bt/aapt" dump badging "$apk" | grep -F "package: name='com.nekovia.canbus' versionCode='$code' versionName='$version'"
+          sha256sum "$apk"
+      - name: Upload signed APK (trusted main only)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
         with:
           name: Nekovia-CANBUS-Android
           path: dist/*.apk
           if-no-files-found: error
+      - name: Upload unsigned verification APK (other branches)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nekovia-CANBUS-unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: [firmware, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Nekovia-CANBUS-Android
+          path: delivery/android
+      - uses: actions/download-artifact@v4
+        with:
+          name: STM32F103C8-firmware
+          path: delivery/firmware
+      - name: Publish only verified APK and profile-labelled USB firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apks=(delivery/android/Nekovia-CANBUS-*.apk)
+          fw=(delivery/firmware/Nekovia-CANBUS-F103C8-*.canfw)
+          test "${#apks[@]}" -eq 1 && test "${#fw[@]}" -ge 1
+          filename="$(basename "${apks[0]}")"
+          [[ "$filename" =~ ^Nekovia-CANBUS-([1-9][0-9]*)-([0-9]+\.[0-9]+\.[0-9]+(-beta\.[1-9][0-9]*)?)\.apk$ ]]
+          version="${BASH_REMATCH[2]}"
+          tag="v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace assets"
+            exit 1
+          fi
+          flags=()
+          if [[ "$version" == *-beta.* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$tag" "${apks[0]}" "${fw[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${flags[@]}" --title "Nekovia CANBUS $version" --notes "Signed release APK and profile-labelled USB firmware. Test the adapter only on a bench disconnected from the vehicle. Existing debug APKs use a different signature: uninstall the debug app before installing the first release build; future releases keep the same certificate. Firmware and APK versions are independent. Factory images are not published as USB updates."
