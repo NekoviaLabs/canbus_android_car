@@ -18,11 +18,10 @@ jobs:
       - run: g++ -std=c++11 -Wall -Wextra -Werror -Iinclude tests/test_keys.cpp -o /tmp/test_keys && /tmp/test_keys
       - run: pio run -e bootloader -e app
       - run: |
-          python tools/image.py --boot .pio/build/bootloader/firmware.bin --app .pio/build/app/firmware.bin --out dist/factory-0.2.0.bin
-          python tools/image.py --app .pio/build/app/firmware.bin --out dist/update-0.2.0.canfw
+          python tools/release_assets.py --boot .pio/build/bootloader/firmware.bin --app .pio/build/app/firmware.bin --source src/main.cpp --out dist
       - uses: actions/upload-artifact@v4
         with:
-          name: STM32F103C8-0.2.0
+          name: STM32F103C8-firmware
           path: dist/
           if-no-files-found: error
   android:
@@ -45,10 +44,14 @@ jobs:
         run: |
           javac -d /tmp/canbus-java android/app/src/main/java/com/nekovia/canbus/{KeyProfile,FirmwareImage,SerialClient}.java tests/ProtocolTest.java
           java -cp /tmp/canbus-java com.nekovia.canbus.ProtocolTest
+          curl -fsSL https://repo.maven.apache.org/maven2/org/json/json/20240303/json-20240303.jar -o /tmp/canbus-json.jar
+          echo "3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b618414ed  /tmp/canbus-json.jar" | sha256sum -c -
+          javac -cp /tmp/canbus-json.jar -d /tmp/canbus-java android/app/src/main/java/com/nekovia/canbus/{FirmwareImage,ReleasePolicy,ReleaseClient}.java tests/ReleaseTest.java
+          java -cp /tmp/canbus-java:/tmp/canbus-json.jar com.nekovia.canbus.ReleaseTest
       - run: gradle -p android :app:assembleDebug --no-daemon
       - run: |
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/Nekovia-CANBUS-0.2.0-beta.2.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/Nekovia-CANBUS-22-0.2.0-beta.3.apk
       - uses: actions/upload-artifact@v4
         with:
           name: Nekovia-CANBUS-Android

@@ -41,11 +41,13 @@ public final class MainActivity extends Activity {
     private volatile UsbDevice attached;
     private boolean busy, destroyed, learning, keysAvailable, pollPending, visible;
     private int tabIndex;
-    private TextView headline, connection, diagnostic, adcLabel, updateLabel;
+    private TextView headline, connection, diagnostic, adcLabel, updateLabel, appUpdateLabel, targetLabel;
     private LinearLayout root, content;
     private final View[] screens=new View[4];
     private final Button[] tabs=new Button[4];
-    private Button connectButton, disconnectButton, learnButton, readButton, saveButton, firmwareButton, statusButton;
+    private Button connectButton, disconnectButton, learnButton, readButton, saveButton, firmwareButton, statusButton, appCheckButton, appInstallButton, fwCheckButton, fwRemoteButton;
+    private ReleaseClient.Item appUpdate, fwUpdate;
+    private String targetProfile;
     private CheckBox enable1,enable2;
     private EditText debounce,hold,repeat;
     private final Row[] rows=new Row[KeyProfile.COUNT];
@@ -74,7 +76,7 @@ public final class MainActivity extends Activity {
                 if(intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED,false)&&device!=null)open(device);
                 else setInfo("Доступ к USB не предоставлен");
             }else if(UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)&&device!=null&&device.equals(attached)){
-                keysAvailable=false;learning=false;setInfo("Адаптер отключён");
+                keysAvailable=false;learning=false;setInfo("Адаптер отключён");setTarget(null);
                 // Close after any in-flight read/write exits; no simultaneous port access.
                 io.execute(()->{closeClient();ui.post(()->{if(!destroyed)refreshButtons();});});refreshButtons();
             }
@@ -165,18 +167,81 @@ public final class MainActivity extends Activity {
     }
     private LinearLayout field(String text,EditText e){LinearLayout c=column();c.addView(label(text,12,MUTED));c.addView(e);return c;}
     private View makeUpdate(){
-        LinearLayout list=column(),p=panel(list);
-        p.addView(label("Обновление STM32",19,TEXT));
-        p.addView(label("Загрузите файл .canfw, соответствующий STM32F103C8. Подключение только на стенде, без CAN автомобиля.",14,MUTED));
-        firmwareButton=button("Выбрать прошивку…",()->{
+        LinearLayout list=column(),app=panel(list);
+        app.addView(label("Обновление приложения",19,TEXT));
+        String installed="—";
+        try{installed=ApkUpdate.installed(this).versionName;}catch(Exception ignored){}
+        appUpdateLabel=label("Установлено: "+installed,15,MUTED);app.addView(appUpdateLabel);
+        appCheckButton=button("Проверить обновление приложения",this::checkAppUpdate);
+        appInstallButton=button("Скачать и установить APK",this::installAppUpdate);
+        app.addView(appCheckButton);app.addView(appInstallButton);
+        LinearLayout p=panel(list);
+        p.addView(label("Обновление адаптера STM32",19,TEXT));
+        targetLabel=label("Подключите адаптер для определения профиля",14,MUTED);p.addView(targetLabel);
+        p.addView(label("Прошивка должна соответствовать типу платы и профилю автомобиля. Только на стенде, без CAN автомобиля.",14,MUTED));
+        fwCheckButton=button("Проверить прошивку на GitHub",this::checkFirmwareUpdate);p.addView(fwCheckButton);
+        fwRemoteButton=button("Скачать и записать выбранную прошивку",this::installFirmwareUpdate);p.addView(fwRemoteButton);
+        firmwareButton=button("Выбрать локальный файл .canfw…",()->{
             if(busy||client==null)return;
             Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("*/*");i.addCategory(Intent.CATEGORY_OPENABLE);
             startActivityForResult(i,PICK_FIRMWARE);
         });p.addView(firmwareButton);
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);p.addView(progress,new LinearLayout.LayoutParams(-1,dp(22)));
         updateLabel=label("Ожидание файла",15,MUTED);p.addView(updateLabel);
-        p.addView(label("Не отключайте USB и не закрывайте приложение до появления подтверждённой версии. После сбоя можно повторно выбрать тот же пакет.",14,MUTED));
+        p.addView(label("Не отключайте USB до подтверждения версии. Первая миграция или восстановление без ID возможны только вручную с подтверждением выбранного профиля.",14,MUTED));
         return scroll(list);
+    }
+    private void checkAppUpdate(){
+        appUpdate=null;appUpdateLabel.setText("Проверка GitHub…");
+        task(()->ReleaseClient.checkApp(ApkUpdate.code(ApkUpdate.installed(this))),r->{
+            appUpdate=r;appUpdateLabel.setText(r==null?"Подходящих новых версий нет":"Доступно приложение "+r.version);
+        });
+    }
+    private void installAppUpdate(){
+        final ReleaseClient.Item selected=appUpdate;
+        if(selected==null||busy)return;
+        if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
+            appUpdateLabel.setText("Разрешите установку из этого приложения и повторите.");
+            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName())));
+            return;
+        }
+        appUpdateLabel.setText("Загрузка и проверка подписи APK…");
+        task(()->{ApkUpdate.download(this,selected);return true;},r->{
+            appUpdateLabel.setText("APK проверен. Подтвердите установку в Android.");
+            Intent intent=new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(Uri.parse("content://"+getPackageName()+".updates/apk"),"application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try{startActivity(intent);}catch(Exception e){appUpdateLabel.setText("Не удалось открыть установщик Android");}
+        });
+    }
+    private void checkFirmwareUpdate(){
+        if(client==null||busy||targetProfile==null)return;
+        fwUpdate=null;updateLabel.setText("Проверка профиля и GitHub…");
+        final SerialClient c=client;
+        task(()->{
+            String info=c.hello(),profile=c.target();
+            String version=info.startsWith("APP F103C8 ")?info.substring("APP F103C8 ".length()):null;
+            return ReleaseClient.checkFirmware(profile,version);
+        },r->{fwUpdate=r;updateLabel.setText(r==null?"Подходящих новых прошивок нет":"Доступна прошивка "+r.version+" · профиль "+r.profile);});
+    }
+    private void installFirmwareUpdate(){
+        final ReleaseClient.Item selected=fwUpdate;
+        if(client==null||targetProfile==null||selected==null||busy)return;
+        final SerialClient selectedClient=client;
+        new AlertDialog.Builder(this).setTitle("Обновить адаптер до "+selected.version+"?")
+            .setMessage("Профиль "+selected.profile+". Адаптер должен быть отключён от автомобиля. Не отключайте USB во время записи.")
+            .setNegativeButton("Отмена",null).setPositiveButton("Обновить",(dialog,id)->{if(client!=selectedClient)return;startFirmwareUpdate(()->{
+                ByteArrayOutputStream out=new ByteArrayOutputStream();
+                ReleaseClient.download(selected,out);
+                FirmwareImage image=FirmwareImage.parse(out.toByteArray());
+                if(!selected.profile.equals(image.profileHex()))throw new IOException("Профиль файла не совпадает с релизом");
+                return image;
+            },false,null);}).show();
+    }
+    private void setTarget(String profile){
+        targetProfile=profile;fwUpdate=null;
+        targetLabel.setText(profile==null?"Профиль пока неизвестен. Интернет-обновление заблокировано; для старой версии доступна ручная миграция.":
+            "STM32F103C8 · профиль "+profile+("4C520001".equals(profile)?" · Land Rover / исходный протокол":""));
     }
     private View makeSupport(){
         LinearLayout list=column(),p=panel(list);
@@ -212,6 +277,9 @@ public final class MainActivity extends Activity {
         connectButton.setEnabled(!busy&&!connected);disconnectButton.setEnabled(!busy&&connected);
         statusButton.setEnabled(!busy&&connected&&deviceInfo.startsWith("APP "));
         firmwareButton.setEnabled(!busy&&connected);
+        fwCheckButton.setEnabled(!busy&&connected&&targetProfile!=null);
+        fwRemoteButton.setEnabled(!busy&&connected&&targetProfile!=null&&fwUpdate!=null&&targetProfile.equals(fwUpdate.profile));
+        appCheckButton.setEnabled(!busy);appInstallButton.setEnabled(!busy&&appUpdate!=null);
         readButton.setEnabled(!busy&&connected);learnButton.setEnabled(!busy&&connected&&keysAvailable);
         saveButton.setEnabled(!busy&&connected&&keysAvailable);
         learnButton.setText(learning?"Закончить обучение":"Обучение");
@@ -254,7 +322,7 @@ public final class MainActivity extends Activity {
         PendingIntent pi=PendingIntent.getBroadcast(this,0,new Intent(USB_PERMISSION).setPackage(getPackageName()),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         usb.requestPermission(d,pi);
     }
-    private static final class Connected{String version;KeyProfile profile;}
+    private static final class Connected{String version,target;KeyProfile profile;}
     private void open(UsbDevice d){
         if(busy||client!=null)return;
         setInfo("Подключение к CH340…");
@@ -270,12 +338,13 @@ public final class MainActivity extends Activity {
                 port.setDTR(false);port.setRTS(false);
                 c=new SerialClient(new UsbLink(port));
                 Thread.sleep(3000);Connected result=new Connected();result.version=c.hello();
+                try{result.target=c.target();}catch(IOException ignored){result.target=null;}
                 if(result.version.startsWith("APP ")) {
                     try{result.profile=c.getKeys();}catch(IOException e){if(!"ERR COMMAND".equals(e.getMessage()))throw e;}
                 }
                 client=c;attached=d;return result;
             }catch(Exception e){if(c!=null){try{c.link.close();}catch(IOException ignored){}}else{try{port.close();}catch(Exception ignored){}conn.close();}throw e;}
-        },r->{setInfo(r.version);diagnostic.setText("Подключено к "+d.getDeviceName());applyProfile(r.profile);});
+        },r->{setInfo(r.version);diagnostic.setText("Подключено к "+d.getDeviceName());setTarget(r.target);applyProfile(r.profile);});
     }
     private void closeClient(){
         SerialClient c=client;client=null;attached=null;
@@ -283,7 +352,7 @@ public final class MainActivity extends Activity {
     }
     private void disconnect(){
         task(()->{if(client!=null&&learning)try{client.learn(false);}catch(IOException ignored){}closeClient();return true;},
-            r->{setInfo("Не подключено");keysAvailable=false;learning=false;diagnostic.setText("Нет соединения");adcLabel.setText("KEY1: —     KEY2: —");});
+            r->{setInfo("Не подключено");setTarget(null);keysAvailable=false;learning=false;diagnostic.setText("Нет соединения");adcLabel.setText("KEY1: —     KEY2: —");});
     }
     private void readStatus(){if(client!=null)task(()->client.status(),s->diagnostic.setText(s));}
     private void applyProfile(KeyProfile p){
@@ -331,13 +400,49 @@ public final class MainActivity extends Activity {
             task(()->{client.saveKeys(p);return client.getKeys();},r->{learning=false;applyProfile(r);Toast.makeText(this,"Настройки сохранены в STM32",Toast.LENGTH_SHORT).show();});
         }catch(IllegalArgumentException ex){new AlertDialog.Builder(this).setTitle("Проверьте настройки").setMessage(message(ex)).setPositiveButton("OK",null).show();}
     }
+    private static final class LocalCandidate { final FirmwareImage image; final boolean legacy; final String actual; LocalCandidate(FirmwareImage i,String a){image=i;actual=a;legacy=a==null;} }
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
         super.onActivityResult(requestCode,resultCode,data);
         if(requestCode!=PICK_FIRMWARE||resultCode!=RESULT_OK||data==null||data.getData()==null||client==null)return;
         Uri uri=data.getData();
-        new AlertDialog.Builder(this).setTitle("Записать новую прошивку?")
-            .setMessage("Адаптер должен быть отключён от автомобиля. Не отключайте USB до окончания обновления.")
-            .setNegativeButton("Отмена",null).setPositiveButton("Обновить",(dialog,id)->update(uri)).show();
+        final SerialClient selectedClient=client;
+        // Parse the file and independently read the adapter before showing confirmation.
+        task(()->{
+            FirmwareImage image=loadImage(uri);
+            String info=selectedClient.hello();
+            String actual=info.startsWith("APP ")?selectedClient.targetOrNull():null;
+            if(actual==null&&!SerialClient.legacyAllowed(info,image))
+                throw new IOException("Нельзя подтвердить профиль адаптера. Запись заблокирована.");
+            return new LocalCandidate(image,actual);
+        },candidate->{
+            if(client!=selectedClient)return;
+            final FirmwareImage image=candidate.image;
+            final boolean legacy=candidate.legacy;
+            final boolean switchProfile=!legacy&&!candidate.actual.equals(image.profileHex());
+            final String confirmedFrom=switchProfile?candidate.actual:null;
+            if(switchProfile){
+                new AlertDialog.Builder(this).setTitle("Внимание: прошивка для другого автомобиля/адаптера")
+                    .setMessage("Текущий профиль: "+candidate.actual+"\nПрофиль файла: "+image.profileHex()+
+                        "\n\nУстанавливай только если намеренно меняешь профиль и проверил совместимость платы. Отключи адаптер от автомобиля. Автоматические обновления будут использовать новый ID.")
+                    .setNegativeButton("Отмена",null)
+                    .setPositiveButton("Установить другой профиль",(d,id)->{
+                        new AlertDialog.Builder(this).setTitle("Подтвердить смену профиля?")
+                            .setMessage("Профиль "+candidate.actual+" → "+image.profileHex()+". Не отключай USB во время записи.")
+                            .setNegativeButton("Отмена",null).setPositiveButton("Подтверждаю",(confirm,n)->{
+                                if(client==selectedClient)startFirmwareUpdate(()->image,false,confirmedFrom);
+                            }).show();
+                    }).show();
+                return;
+            }
+            String warning=legacy?
+                "Адаптер не сообщает текущий ID. Выбранный профиль: "+image.profileHex()+". Проверь, что прошивка предназначена для твоей платы и нужного автомобиля. После записи адаптер будет сообщать новый ID. Только на стенде.":
+                "Профиль файла "+image.profileHex()+" соответствует адаптеру. Адаптер должен быть отключён от автомобиля. Не отключайте USB до окончания обновления.";
+            new AlertDialog.Builder(this).setTitle(legacy?"Профиль адаптера неизвестен":"Записать новую прошивку?")
+                .setMessage(warning).setNegativeButton("Отмена",null)
+                .setPositiveButton(legacy?"Подтверждаю выбранный профиль":"Обновить",(dialog,id)->{
+                    if(client==selectedClient)startFirmwareUpdate(()->image,legacy,null);
+                }).show();
+        });
     }
     private FirmwareImage loadImage(Uri uri)throws IOException{
         try(InputStream s=getContentResolver().openInputStream(uri);ByteArrayOutputStream out=new ByteArrayOutputStream()){
@@ -347,18 +452,19 @@ public final class MainActivity extends Activity {
             return FirmwareImage.parse(out.toByteArray());
         }
     }
-    private void update(Uri uri){
+    private void startFirmwareUpdate(Work<FirmwareImage> source,boolean legacy,String confirmedFrom){
         if(busy||client==null)return;
+        final SerialClient c=client;
         updating=true;getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         updateLabel.setText("Проверка файла и вход в загрузчик…");progress.setProgress(0);
         task(()->{
-            FirmwareImage image=loadImage(uri);
-            if(learning)client.learn(false);
-            String version=client.update(image,n->ui.post(()->{if(!destroyed){progress.setProgress(n);updateLabel.setText(n<100?"Запись и проверка: "+n+"%":"Прошивка проверена");}}));
-            Connected r=new Connected();r.version=version;
-            try{r.profile=client.getKeys();}catch(IOException e){if(!"ERR COMMAND".equals(e.getMessage()))throw e;}
+            FirmwareImage image=source.run();
+            if(learning)c.learn(false);
+            String version=c.update(image,n->ui.post(()->{if(!destroyed){progress.setProgress(n);updateLabel.setText(n<100?"Запись и проверка: "+n+"%":"Прошивка проверена");}}),legacy,confirmedFrom);
+            Connected r=new Connected();r.version=version;r.target=c.target();
+            try{r.profile=c.getKeys();}catch(IOException e){if(!"ERR COMMAND".equals(e.getMessage()))throw e;}
             return r;
-        },r->{updating=false;getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);learning=false;setInfo(r.version);applyProfile(r.profile);updateLabel.setText("Обновлено: "+r.version);progress.setProgress(100);});
+        },r->{updating=false;getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);learning=false;setInfo(r.version);setTarget(r.target);applyProfile(r.profile);updateLabel.setText("Обновлено: "+r.version);progress.setProgress(100);});
     }
     @Override protected void onStart(){super.onStart();visible=true;}
     @Override protected void onStop(){

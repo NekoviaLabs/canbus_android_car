@@ -31,6 +31,22 @@ final class SerialClient {
         link.clear();
         return command("HELLO",s->s.startsWith("APP F103C8 ")||s.equals("BOOT F103C8 1"),4000);
     }
+    String target() throws IOException {
+        String line=command("TARGET",s->s.startsWith("TARGET "),2000);
+        if(!line.matches("TARGET F103C8 [1-9A-F][0-9A-F]{7}"))throw new IOException("Неизвестный тип адаптера");
+        return line.substring("TARGET F103C8 ".length());
+    }
+    String targetOrNull()throws IOException {
+        try{return target();}catch(IOException e){if("ERR COMMAND".equals(e.getMessage()))return null;throw e;}
+    }
+    static boolean legacyAllowed(String info,FirmwareImage fw){
+        // Known legacy application versions or the original recovery bootloader.
+        // FirmwareImage.parse already checked F103C8, layout, embedded profile and CRC.
+        return info.matches("APP F103C8 (0\\.1\\.[01]|0\\.2\\.0)")||info.equals("BOOT F103C8 1");
+    }
+    void requireProfile(FirmwareImage firmware)throws IOException {
+        if(!firmware.profileHex().equals(target()))throw new IOException("Прошивка другого профиля автомобиля");
+    }
     String status() throws IOException {
         return command("STATUS",s->s.startsWith("CAN "),2000);
     }
@@ -81,11 +97,21 @@ final class SerialClient {
         }
     }
     String update(FirmwareImage firmware,Progress progress)throws IOException,InterruptedException{
+        return update(firmware,progress,false,null);
+    }
+    String update(FirmwareImage firmware,Progress progress,boolean confirmLegacy,String confirmedFromProfile)throws IOException,InterruptedException{
         String before=hello();
         if(before.startsWith("APP ")){
+            String actual=targetOrNull();
+            if(actual!=null&&!actual.equals(firmware.profileHex())&&!actual.equals(confirmedFromProfile))
+                throw new IOException("Прошивка предназначена для другого автомобиля/адаптера. Требуется отдельное ручное подтверждение смены профиля.");
+            if(actual==null&&(!confirmLegacy||!legacyAllowed(before,firmware)))
+                throw new IOException("Старая прошивка без ID: подтвердите исходный профиль для миграции");
             command("BOOT F103C8","OK RESET"::equals,4000);
             Thread.sleep(500);
             if(!hello().equals("BOOT F103C8 1"))throw new IOException("Не удалось войти в загрузчик");
+        }else if(!confirmLegacy||!legacyAllowed(before,firmware)){
+            throw new IOException("Профиль в загрузчике v1 не читается. Требуется ручное подтверждение восстановления.");
         }
         progress.accept(0);
         command(String.format(Locale.US,"BEGIN F103C8 %X %08X",firmware.data.length,firmware.crc),"OK"::equals,20000);
@@ -103,6 +129,7 @@ final class SerialClient {
         Thread.sleep(3000);
         String result=hello();
         if(!result.startsWith("APP F103C8 "))throw new IOException("Запись проверена, но приложение не запустилось");
+        requireProfile(firmware);
         progress.accept(100);return result;
     }
 }

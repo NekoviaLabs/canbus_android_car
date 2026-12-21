@@ -4,7 +4,9 @@
 #include "codec.h"
 #include "key_config.h"
 #include "key_store.h"
-#define FW_VERSION "0.2.0"
+#include "target_profile.h"
+#define FW_VERSION "0.3.0"
+static const volatile NekoviaProfileIdentity targetIdentity={NEKOVIA_PROFILE_MAGIC,NEKOVIA_PROFILE_ID};
 
 static CAN_HandleTypeDef canHandle;
 static bool canReady;
@@ -233,6 +235,7 @@ static void requestBoot() {
 static void handleUsb(const char *line) {
     if (!strcmp(line,"HELLO") || !strcmp(line,"INFO"))
         Serial1.println("APP F103C8 " FW_VERSION);
+    else if (!strcmp(line,"TARGET")) { Serial1.print("TARGET F103C8 "); Serial1.println(targetIdentity.profile, HEX); }
     else if (!strcmp(line,"BOOT F103C8")) requestBoot();
     else if (!strncmp(line,"KEY ",4)) handleKeyCommand(line);
     else if (!strcmp(line,"STATUS")) {
