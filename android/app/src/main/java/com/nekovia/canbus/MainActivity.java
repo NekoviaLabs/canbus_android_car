@@ -31,7 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
-    private static final String USB_PERMISSION="com.nekovia.canbus.USB_PERMISSION";
+    private static final String USB_PERMISSION="com.nekovia.canbus.USB_PERMISSION", USB_REQUEST_ID="com.nekovia.canbus.USB_REQUEST_ID";
     private static final int PICK_FIRMWARE=41;
     private static final int BG=0xff10181f,CARD=0xff1d2b35,TEXT=0xffe6f0f3,MUTED=0xff9db3bd,ACCENT=0xff78d8c6;
     private final ExecutorService io=Executors.newSingleThreadExecutor();
@@ -39,10 +39,12 @@ public final class MainActivity extends Activity {
     private UsbManager usb;
     private volatile SerialClient client;
     // USB identity and lifecycle flags are owned by the main thread.
-    private UsbDevice attached;
+    private UsbDevice attached,permissionDevice;
+    private PendingIntent permissionIntent;
+    private long permissionToken;
     private boolean busy, closing, learningStopPending, destroyed, learning, keysAvailable, pollPending, visible;
     private volatile int session; // changed only by the UI; workers use it to reject stale work
-    private boolean blocked(){return busy||closing||learningStopPending||destroyed;}
+    private boolean blocked(){return busy||closing||learningStopPending||destroyed||permissionDevice!=null;}
     private int tabIndex;
     private TextView headline, connection, diagnostic, adcLabel, updateLabel, appUpdateLabel, targetLabel;
     private LinearLayout root, content;
@@ -83,10 +85,20 @@ public final class MainActivity extends Activity {
             else device=intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
             if(destroyed)return;
             if(USB_PERMISSION.equals(action)){
-                if(intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED,false)&&device!=null)open(device);
-                else if(!blocked()&&client==null)setInfo("Доступ к USB не предоставлен");
-            }else if(UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)&&device!=null&&device.equals(attached)){
-                onUsbDetached();
+                // Immutable PendingIntent need not expose the fill-in extras. Trust only
+                // the selected device, request token, current USB inventory and framework grant.
+                if(permissionDevice==null||intent.getLongExtra(USB_REQUEST_ID,0)!=permissionToken)return;
+                UsbDevice requested=permissionDevice;
+                clearPermissionRequest();
+                UsbDevice current=usb.getDeviceList().get(requested.getDeviceName());
+                if(current!=null&&requested.equals(current)&&usb.hasPermission(current)){
+                    open(current);
+                }else{setInfo("Доступ к USB не предоставлен или адаптер отключён");refreshButtons();}
+            }else if(UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)&&device!=null){
+                if(device.equals(permissionDevice)){
+                    clearPermissionRequest();setInfo("Адаптер отключён");refreshButtons();
+                }
+                if(device.equals(attached))onUsbDetached();
             }
         }
     };
@@ -363,9 +375,24 @@ public final class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Выберите адаптер CH340").setItems(names,(d,i)->request(devices.get(i))).show();
     }
     private void request(UsbDevice d){
+        if(blocked()||client!=null)return;
         if(usb.hasPermission(d)){open(d);return;}
-        PendingIntent pi=PendingIntent.getBroadcast(this,0,new Intent(USB_PERMISSION).setPackage(getPackageName()),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
-        usb.requestPermission(d,pi);
+        permissionDevice=d;
+        // Put our own request identity in the immutable base intent, not the USB fill-in.
+        do{permissionToken=new java.security.SecureRandom().nextLong();}while(permissionToken==0);
+        int requestCode=(int)(permissionToken^(permissionToken>>>32));
+        Intent callback=new Intent(USB_PERMISSION).setPackage(getPackageName()).putExtra(USB_REQUEST_ID,permissionToken);
+        try{
+            permissionIntent=PendingIntent.getBroadcast(this,requestCode,callback,PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_ONE_SHOT);
+            setInfo("Ожидание разрешения USB…");refreshButtons();
+            usb.requestPermission(d,permissionIntent);
+        }catch(RuntimeException e){
+            clearPermissionRequest();setInfo("Не удалось запросить доступ к USB: "+message(e));refreshButtons();
+        }
+    }
+    private void clearPermissionRequest(){
+        if(permissionIntent!=null)permissionIntent.cancel();
+        permissionIntent=null;permissionDevice=null;permissionToken=0;
     }
     private static final class Connected{String version,target,keyWarning;KeyProfile profile;}
     private void open(UsbDevice d){
@@ -566,7 +593,7 @@ public final class MainActivity extends Activity {
         super.onStop();
     }
     @Override protected void onDestroy(){
-        destroyed=true;session++;ui.removeCallbacksAndMessages(null);unregisterReceiver(receiver);
+        destroyed=true;session++;ui.removeCallbacksAndMessages(null);clearPermissionRequest();unregisterReceiver(receiver);
         // Never block the Activity's main thread awaiting an in-flight USB transfer.
         io.execute(()->closeClient(true));
         io.shutdown();super.onDestroy();
