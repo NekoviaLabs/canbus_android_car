@@ -38,8 +38,11 @@ public final class MainActivity extends Activity {
     private final Handler ui=new Handler(Looper.getMainLooper());
     private UsbManager usb;
     private volatile SerialClient client;
-    private volatile UsbDevice attached;
-    private boolean busy, destroyed, learning, keysAvailable, pollPending, visible;
+    // USB identity and lifecycle flags are owned by the main thread.
+    private UsbDevice attached;
+    private boolean busy, closing, learningStopPending, destroyed, learning, keysAvailable, pollPending, visible;
+    private volatile int session; // changed only by the UI; workers use it to reject stale work
+    private boolean blocked(){return busy||closing||learningStopPending||destroyed;}
     private int tabIndex;
     private TextView headline, connection, diagnostic, adcLabel, updateLabel, appUpdateLabel, targetLabel;
     private LinearLayout root, content;
@@ -56,12 +59,18 @@ public final class MainActivity extends Activity {
     private boolean updating;
     private final Runnable ticker=new Runnable(){public void run(){
         if(destroyed)return;
-        if(visible && tabIndex==1 && keysAvailable && client!=null && !busy && !pollPending){
-            final SerialClient c=client;pollPending=true;
+        if(visible && tabIndex==1 && keysAvailable && client!=null && !blocked() && !pollPending){
+            final SerialClient c=client;final int epoch=session;pollPending=true;
             io.execute(()->{
-                try{int[] a=c.adc(); ui.post(()->{if(!destroyed&&client==c)adcLabel.setText("KEY1: "+a[0]+"     KEY2: "+a[1]);});}
-                catch(Exception e){ui.post(()->{if(!destroyed&&client==c){adcLabel.setText("АЦП недоступен: "+message(e));learning=false;refreshButtons();}});}
-                finally{ui.post(()->pollPending=false);}
+                String status;
+                try{int[] a=c.adc();status="KEY1: "+a[0]+"     KEY2: "+a[1];}
+                catch(Exception e){status="АЦП недоступен: "+message(e);}
+                final String result=status;
+                ui.post(()->{
+                    if(destroyed)return;
+                    pollPending=false;
+                    if(session==epoch&&client==c&&!closing)adcLabel.setText(result);
+                });
             });
         }
         ui.postDelayed(this,450);
@@ -72,13 +81,12 @@ public final class MainActivity extends Activity {
             UsbDevice device;
             if(Build.VERSION.SDK_INT>=33)device=intent.getParcelableExtra(UsbManager.EXTRA_DEVICE,UsbDevice.class);
             else device=intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            if(destroyed)return;
             if(USB_PERMISSION.equals(action)){
                 if(intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED,false)&&device!=null)open(device);
-                else setInfo("Доступ к USB не предоставлен");
+                else if(!blocked()&&client==null)setInfo("Доступ к USB не предоставлен");
             }else if(UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)&&device!=null&&device.equals(attached)){
-                keysAvailable=false;learning=false;setInfo("Адаптер отключён");setTarget(null);
-                // Close after any in-flight read/write exits; no simultaneous port access.
-                io.execute(()->{closeClient();ui.post(()->{if(!destroyed)refreshButtons();});});refreshButtons();
+                onUsbDetached();
             }
         }
     };
@@ -88,6 +96,20 @@ public final class MainActivity extends Activity {
         if(Build.VERSION.SDK_INT>=33)registerReceiver(receiver,filter,Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(receiver,filter);
         createUi();ui.post(ticker);
+    }
+    private void onUsbDetached(){
+        // Invalidate queued UI results, including those from an open() still in flight.
+        session++;attached=null;closing=true;learningStopPending=false;
+        keysAvailable=false;learning=false;setInfo("Адаптер отключён");setTarget(null);
+        diagnostic.setText("Нет соединения");adcLabel.setText("KEY1: —     KEY2: —");
+        if(updating){updateLabel.setText("USB отключён. Подключите адаптер и повторите обновление.");updating=false;}
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        refreshButtons();
+        // All port access, including closing, is serialized by the same executor.
+        io.execute(()->{
+            closeClient(false);
+            ui.post(()->{if(!destroyed){closing=false;refreshButtons();}});
+        });
     }
     private int dp(float n){return Math.round(n*getResources().getDisplayMetrics().density);}
     private LinearLayout column(){LinearLayout v=new LinearLayout(this);v.setOrientation(LinearLayout.VERTICAL);return v;}
@@ -182,7 +204,7 @@ public final class MainActivity extends Activity {
         fwCheckButton=button("Проверить прошивку на GitHub",this::checkFirmwareUpdate);p.addView(fwCheckButton);
         fwRemoteButton=button("Скачать и записать выбранную прошивку",this::installFirmwareUpdate);p.addView(fwRemoteButton);
         firmwareButton=button("Выбрать локальный файл .canfw…",()->{
-            if(busy||client==null)return;
+            if(blocked()||client==null)return;
             Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("*/*");i.addCategory(Intent.CATEGORY_OPENABLE);
             startActivityForResult(i,PICK_FIRMWARE);
         });p.addView(firmwareButton);
@@ -192,30 +214,42 @@ public final class MainActivity extends Activity {
         return scroll(list);
     }
     private void checkAppUpdate(){
+        if(blocked())return;
         appUpdate=null;appUpdateLabel.setText("Проверка GitHub…");
-        task(()->ReleaseClient.checkApp(ApkUpdate.code(ApkUpdate.installed(this))),r->{
+        appTask(()->ReleaseClient.checkApp(ApkUpdate.code(ApkUpdate.installed(this))),r->{
             appUpdate=r;appUpdateLabel.setText(r==null?"Подходящих новых версий нет":"Доступно приложение "+r.version);
         });
     }
     private void installAppUpdate(){
         final ReleaseClient.Item selected=appUpdate;
-        if(selected==null||busy)return;
+        if(selected==null||blocked())return;
+        // Android 6–7 use a global setting; Android 8+ grants access per app.
+        Intent settings=null;
         if(Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
-            appUpdateLabel.setText("Разрешите установку из этого приложения и повторите.");
-            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName())));
+            settings=new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+getPackageName()));
+        }else if(Build.VERSION.SDK_INT<26&&android.provider.Settings.Secure.getInt(getContentResolver(),
+                android.provider.Settings.Secure.INSTALL_NON_MARKET_APPS,0)==0){
+            settings=new Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS);
+        }
+        if(settings!=null){
+            appUpdateLabel.setText("Разрешите установку приложений из этого источника в настройках Android и повторите.");
+            try{startActivity(settings);}
+            catch(android.content.ActivityNotFoundException|SecurityException e){
+                appUpdateLabel.setText("Не удалось открыть настройки. Проверьте разрешение установки вручную в настройках Android.");
+            }
             return;
         }
         appUpdateLabel.setText("Загрузка и проверка подписи APK…");
-        task(()->{ApkUpdate.download(this,selected);return true;},r->{
+        appTask(()->{ApkUpdate.download(this,selected);return true;},r->{
             appUpdateLabel.setText("APK проверен. Подтвердите установку в Android.");
             Intent intent=new Intent(Intent.ACTION_VIEW);
             intent.setDataAndType(Uri.parse("content://"+getPackageName()+".updates/apk"),"application/vnd.android.package-archive");
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            try{startActivity(intent);}catch(Exception e){appUpdateLabel.setText("Не удалось открыть установщик Android");}
+            try{startActivity(intent);}catch(android.content.ActivityNotFoundException|SecurityException e){appUpdateLabel.setText("Не удалось открыть установщик Android. Проверьте разрешение установки APK.");}
         });
     }
     private void checkFirmwareUpdate(){
-        if(client==null||busy||targetProfile==null)return;
+        if(client==null||blocked()||targetProfile==null)return;
         fwUpdate=null;updateLabel.setText("Проверка профиля и GitHub…");
         final SerialClient c=client;
         task(()->{
@@ -226,7 +260,7 @@ public final class MainActivity extends Activity {
     }
     private void installFirmwareUpdate(){
         final ReleaseClient.Item selected=fwUpdate;
-        if(client==null||targetProfile==null||selected==null||busy)return;
+        if(client==null||targetProfile==null||selected==null||blocked())return;
         final SerialClient selectedClient=client;
         new AlertDialog.Builder(this).setTitle("Обновить адаптер до "+selected.version+"?")
             .setMessage("Профиль "+selected.profile+". Адаптер должен быть отключён от автомобиля. Не отключайте USB во время записи.")
@@ -262,7 +296,7 @@ public final class MainActivity extends Activity {
     }
     private static final class Row{Spinner channel,action;EditText center,tolerance;CheckBox repeats;Button capture;}
     private void showTab(int index){
-        if(busy)return;
+        if(blocked())return;
         if(tabIndex==1&&index!=1&&learning){
             toggleLearn(); // asynchronous exit; flash update is not started while busy
         }
@@ -273,7 +307,8 @@ public final class MainActivity extends Activity {
     private void setInfo(String s){deviceInfo=s;connection.setText(s);}
     private static String message(Exception e){return e.getMessage()!=null?e.getMessage():e.getClass().getSimpleName();}
     private void refreshButtons(){
-        boolean connected=client!=null;
+        boolean connected=client!=null&&!closing;
+        boolean busy=blocked();
         connectButton.setEnabled(!busy&&!connected);disconnectButton.setEnabled(!busy&&connected);
         statusButton.setEnabled(!busy&&connected&&deviceInfo.startsWith("APP "));
         firmwareButton.setEnabled(!busy&&connected);
@@ -288,16 +323,26 @@ public final class MainActivity extends Activity {
     }
     private interface Work<T>{T run()throws Exception;}
     private interface Done<T>{void accept(T result);}
-    private <T> void task(Work<T> work,Done<T> done){
-        if(busy||destroyed)return;
+    private <T> void task(Work<T> work,Done<T> done){runTask(work,done,true);}
+    private <T> void appTask(Work<T> work,Done<T> done){runTask(work,done,false);}
+    private <T> void runTask(Work<T> work,Done<T> done,boolean deviceTask){
+        if(blocked())return;
+        final int epoch=session;
         busy=true;refreshButtons();
         io.execute(()->{
-            try{T result=work.run();ui.post(()->{
-                if(destroyed)return;busy=false;done.accept(result);refreshButtons();
+            try{
+                if(deviceTask&&session!=epoch)throw new IOException("USB-соединение изменилось");
+                T result=work.run();ui.post(()->{
+                if(destroyed)return;
+                busy=false;
+                if(!deviceTask||session==epoch)done.accept(result);
+                refreshButtons();
             });}
             catch(Exception e){ui.post(()->{
-                if(destroyed)return;busy=false;
-                if(client==null)setInfo("Нет соединения");
+                if(destroyed)return;
+                busy=false;
+                if(deviceTask&&session!=epoch){refreshButtons();return;}
+                if(deviceTask&&client==null){attached=null;setInfo("Нет соединения");}
                 if(updating){updateLabel.setText("Обновление не завершено. Повторите запись после подключения.");updating=false;}
                 refreshButtons();getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 new AlertDialog.Builder(this).setTitle("Операция не выполнена").setMessage(message(e)).setPositiveButton("OK",null).show();
@@ -305,7 +350,7 @@ public final class MainActivity extends Activity {
         });
     }
     private void connect(){
-        if(busy||client!=null)return;
+        if(blocked()||client!=null)return;
         if(!getPackageManager().hasSystemFeature("android.hardware.usb.host")){
             new AlertDialog.Builder(this).setMessage("USB Host не заявлен устройством. Попытка подключения всё равно возможна.").setPositiveButton("Понятно",null).show();
         }
@@ -322,37 +367,41 @@ public final class MainActivity extends Activity {
         PendingIntent pi=PendingIntent.getBroadcast(this,0,new Intent(USB_PERMISSION).setPackage(getPackageName()),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
         usb.requestPermission(d,pi);
     }
-    private static final class Connected{String version,target;KeyProfile profile;}
+    private static final class Connected{String version,target,keyWarning;KeyProfile profile;}
     private void open(UsbDevice d){
-        if(busy||client!=null)return;
+        if(blocked()||client!=null)return;
+        attached=d; // remember before the worker opens the port, so detach is not missed
         setInfo("Подключение к CH340…");
         task(()->{
             UsbSerialDriver driver=UsbSerialProber.getDefaultProber().probeDevice(d);
             if(!(driver instanceof Ch34xSerialDriver))throw new IOException("Это не CH340");
+            UsbSerialPort port=driver.getPorts().get(0);
             UsbDeviceConnection conn=usb.openDevice(d);
             if(conn==null)throw new IOException("Не удалось открыть USB");
-            UsbSerialPort port=driver.getPorts().get(0);
             SerialClient c=null;
             try{
                 port.open(conn);port.setParameters(115200,8,UsbSerialPort.STOPBITS_1,UsbSerialPort.PARITY_NONE);
                 port.setDTR(false);port.setRTS(false);
-                c=new SerialClient(new UsbLink(port));
+                c=new SerialClient(new UsbLink(port,conn));
                 Thread.sleep(3000);Connected result=new Connected();result.version=c.hello();
                 try{result.target=c.target();}catch(IOException ignored){result.target=null;}
                 if(result.version.startsWith("APP ")) {
                     try{result.profile=c.getKeys();}catch(IOException e){if(!"ERR COMMAND".equals(e.getMessage()))throw e;}
                 }
-                client=c;attached=d;return result;
+                client=c;return result;
             }catch(Exception e){if(c!=null){try{c.link.close();}catch(IOException ignored){}}else{try{port.close();}catch(Exception ignored){}conn.close();}throw e;}
         },r->{setInfo(r.version);diagnostic.setText("Подключено к "+d.getDeviceName());setTarget(r.target);applyProfile(r.profile);});
     }
-    private void closeClient(){
-        SerialClient c=client;client=null;attached=null;
-        if(c!=null)try{c.link.close();}catch(IOException ignored){}
+    private void closeClient(boolean stopLearning){
+        SerialClient c=client;client=null;
+        if(c!=null){
+            try{if(stopLearning)c.stopLearningIfNeeded();}catch(IOException|RuntimeException ignored){}
+            finally{try{c.link.close();}catch(IOException|RuntimeException ignored){}}
+        }
     }
     private void disconnect(){
-        task(()->{if(client!=null&&learning)try{client.learn(false);}catch(IOException ignored){}closeClient();return true;},
-            r->{setInfo("Не подключено");setTarget(null);keysAvailable=false;learning=false;diagnostic.setText("Нет соединения");adcLabel.setText("KEY1: —     KEY2: —");});
+        task(()->{closeClient(true);return true;},
+            r->{attached=null;setInfo("Не подключено");setTarget(null);keysAvailable=false;learning=false;diagnostic.setText("Нет соединения");adcLabel.setText("KEY1: —     KEY2: —");});
     }
     private void readStatus(){if(client!=null)task(()->client.status(),s->diagnostic.setText(s));}
     private void applyProfile(KeyProfile p){
@@ -368,11 +417,18 @@ public final class MainActivity extends Activity {
     }
     private void readKeys(){if(client!=null)task(()->client.getKeys(),this::applyProfile);}
     private void toggleLearn(){
-        if(!keysAvailable||client==null||busy)return;
+        if(!keysAvailable||client==null||blocked())return;
         boolean next=!learning;
-        task(()->{client.learn(next);return next;},v->{learning=v && visible;if(v&&!visible){final SerialClient c=client;io.execute(()->{if(c!=null)try{c.learn(false);}catch(IOException ignored){}});}adcLabel.setText(learning?"Удерживайте кнопку руля…":"Режим обучения выключен");});
+        final SerialClient c=client;
+        task(()->{c.learn(next);return next;},v->{learning=v;adcLabel.setText(learning?"Удерживайте кнопку руля…":"Режим обучения выключен");});
     }
-    private int value(EditText e){return Integer.parseInt(e.getText().toString().trim());}
+    private int value(EditText e){
+        try{return Integer.parseInt(e.getText().toString().trim());}
+        catch(NumberFormatException ex){
+            e.setError("Введите целое число");e.requestFocus();
+            throw new IllegalArgumentException("Заполните все числовые поля корректными целыми числами",ex);
+        }
+    }
     private KeyProfile getDraft(){
         KeyProfile p=new KeyProfile();p.mask=(enable1.isChecked()?1:0)|(enable2.isChecked()?2:0);
         p.debounce=value(debounce);p.hold=value(hold);p.repeat=value(repeat);
@@ -382,7 +438,7 @@ public final class MainActivity extends Activity {
         }p.validate();return p;
     }
     private void capture(int slot){
-        if(busy||!learning||client==null)return;
+        if(blocked()||!learning||client==null)return;
         int channel=rows[slot].channel.getSelectedItemPosition();
         task(()->{
             int[] readings=new int[7];
@@ -394,7 +450,7 @@ public final class MainActivity extends Activity {
         },v->{rows[slot].center.setText(""+v);adcLabel.setText("Кнопка "+(slot+1)+": "+v+" · значение получено");});
     }
     private void saveKeys(){
-        if(client==null||busy||!keysAvailable)return;
+        if(client==null||blocked()||!keysAvailable)return;
         try{
             KeyProfile p=getDraft();
             task(()->{client.saveKeys(p);return client.getKeys();},r->{learning=false;applyProfile(r);Toast.makeText(this,"Настройки сохранены в STM32",Toast.LENGTH_SHORT).show();});
@@ -404,6 +460,10 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){
         super.onActivityResult(requestCode,resultCode,data);
         if(requestCode!=PICK_FIRMWARE||resultCode!=RESULT_OK||data==null||data.getData()==null||client==null)return;
+        if(blocked()){
+            updateLabel.setText("Завершите текущую операцию и повторите выбор файла.");
+            return;
+        }
         Uri uri=data.getData();
         final SerialClient selectedClient=client;
         // Parse the file and independently read the adapter before showing confirmation.
@@ -453,33 +513,62 @@ public final class MainActivity extends Activity {
         }
     }
     private void startFirmwareUpdate(Work<FirmwareImage> source,boolean legacy,String confirmedFrom){
-        if(busy||client==null)return;
-        final SerialClient c=client;
+        if(blocked()||client==null)return;
+        final SerialClient c=client;final int epoch=session;
         updating=true;getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         updateLabel.setText("Проверка файла и вход в загрузчик…");progress.setProgress(0);
         task(()->{
             FirmwareImage image=source.run();
-            if(learning)c.learn(false);
-            String version=c.update(image,n->ui.post(()->{if(!destroyed){progress.setProgress(n);updateLabel.setText(n<100?"Запись и проверка: "+n+"%":"Прошивка проверена");}}),legacy,confirmedFrom);
-            Connected r=new Connected();r.version=version;r.target=c.target();
-            try{r.profile=c.getKeys();}catch(IOException e){if(!"ERR COMMAND".equals(e.getMessage()))throw e;}
+            if(session!=epoch)throw new IOException("USB-соединение изменилось");
+            c.stopLearningIfNeeded();
+            if(session!=epoch)throw new IOException("USB-соединение изменилось");
+            String version=c.update(image,n->ui.post(()->{
+                if(!destroyed&&session==epoch&&client==c){
+                    progress.setProgress(n);
+                    updateLabel.setText(n==0?"Подготовка Flash…":n<95?"Запись: "+n+"%":n==95?"Проверка записанного образа…":
+                        n==96?"Образ проверен. Запуск приложения…":n==97?"Перезагрузка STM32…":
+                        n==98?"Проверка ответа STM32…":n==99?"Проверка профиля…":"Прошивка и профиль проверены");
+                }
+            }),legacy,confirmedFrom);
+            Connected r=new Connected();r.version=version;r.target=image.profileHex(); // already verified by update()
+            try{r.profile=c.getKeys();}catch(IOException e){r.keyWarning=message(e);}
             return r;
-        },r->{updating=false;getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);learning=false;setInfo(r.version);setTarget(r.target);applyProfile(r.profile);updateLabel.setText("Обновлено: "+r.version);progress.setProgress(100);});
+        },r->{
+            updating=false;getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            learning=false;setInfo(r.version);setTarget(r.target);applyProfile(r.profile);
+            if(r.keyWarning!=null)adcLabel.setText("Не удалось прочитать настройки: "+r.keyWarning);
+            updateLabel.setText("Обновлено: "+r.version+(r.keyWarning==null?"":" · настройки не прочитаны, переподключите адаптер"));
+            progress.setProgress(100);
+        });
     }
     @Override protected void onStart(){super.onStart();visible=true;}
     @Override protected void onStop(){
         visible=false;
-        if(learning&&!busy){
-            learning=false;
-            final SerialClient c=client;
-            io.execute(()->{if(c!=null)try{c.learn(false);}catch(IOException ignored){}});
-            refreshButtons();
+        // Stop learning even if the enabling command or another operation is still queued.
+        final SerialClient c=client;final int epoch=session;
+        if(c!=null&&(learning||busy||c.mayBeLearning())&&!closing&&!destroyed&&!learningStopPending){
+            learningStopPending=true;refreshButtons();
+            io.execute(()->{
+                String failure=null;
+                try{if(client==c)c.stopLearningIfNeeded();}catch(IOException e){failure=message(e);}
+                final String error=failure;
+                ui.post(()->{
+                    if(destroyed||session!=epoch)return;
+                    learningStopPending=false;
+                    if(client==c){
+                        if(error==null)learning=false;
+                        else adcLabel.setText("Не удалось завершить обучение: "+error);
+                    }
+                    refreshButtons();
+                });
+            });
         }
         super.onStop();
     }
     @Override protected void onDestroy(){
-        destroyed=true;ui.removeCallbacksAndMessages(null);unregisterReceiver(receiver);
-        io.execute(()->{if(client!=null&&learning)try{client.learn(false);}catch(IOException ignored){}closeClient();});
+        destroyed=true;session++;ui.removeCallbacksAndMessages(null);unregisterReceiver(receiver);
+        // Never block the Activity's main thread awaiting an in-flight USB transfer.
+        io.execute(()->closeClient(true));
         io.shutdown();super.onDestroy();
     }
 }

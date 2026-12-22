@@ -16,10 +16,11 @@ final class FirmwareImage {
     String profileHex(){return String.format(Locale.US,"%08X",profile);}
     static long compiledProfile(byte[] data){
         long found=0;
-        for(int i=0;i+12<=data.length;i++){
+        for(int i=0;i+8<=data.length;i++){
             int j=0;while(j<8&&data[i+j]==PROFILE_MAGIC[j])j++;
             if(j!=8)continue;
             if(found!=0)throw new IllegalArgumentException("Повтор идентификатора профиля");
+            if(i+12>data.length)throw new IllegalArgumentException("Неполный идентификатор профиля");
             found=ByteBuffer.wrap(data,i+8,4).order(ByteOrder.LITTLE_ENDIAN).getInt()&0xffffffffL;
             if(found<0x10000000L)throw new IllegalArgumentException("Неверный ID профиля");
         }

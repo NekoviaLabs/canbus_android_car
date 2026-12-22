@@ -1,40 +1,33 @@
 package com.nekovia.canbus;
+import android.hardware.usb.UsbDeviceConnection;
 import com.hoho.android.usbserial.driver.UsbSerialPort;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
 
 final class UsbLink implements SerialClient.Link {
     private final UsbSerialPort port;
+    private final UsbDeviceConnection connection;
     private final byte[] buf=new byte[512];
-    private final StringBuilder pending=new StringBuilder();
-    private final ArrayDeque<String> lines=new ArrayDeque<>();
-    private boolean overflow=false;
-    UsbLink(UsbSerialPort port){this.port=port;}
+    private final SerialLineBuffer lines=new SerialLineBuffer();
+    UsbLink(UsbSerialPort port,UsbDeviceConnection connection){this.port=port;this.connection=connection;}
     public void send(String line)throws IOException{
         port.write((line+"\n").getBytes(StandardCharsets.US_ASCII),3000);
     }
     public String readLine(long deadlineNs)throws IOException{
         while(System.nanoTime()<deadlineNs){
-            if(!lines.isEmpty())return lines.removeFirst();
+            String line=lines.poll();
+            if(line!=null)return line;
             int ms=(int)Math.max(1,Math.min(200,(deadlineNs-System.nanoTime())/1000000L));
             int n=port.read(buf,ms);
-            for(int i=0;i<n;i++){
-                int c=buf[i]&255;
-                if(c=='\n'){
-                    if(!overflow)lines.add(pending.toString().trim());
-                    pending.setLength(0);overflow=false;
-                }else if(c!='\r'){
-                    if(pending.length()>=512 || c<32 || c>126)overflow=true;
-                    else if(!overflow)pending.append((char)c);
-                }
-            }
+            lines.append(buf,n);
         }
-        return lines.pollFirst();
+        return lines.poll();
     }
     public void clear()throws IOException{
-        pending.setLength(0);lines.clear();overflow=false;
+        lines.clear();
         try{port.purgeHwBuffers(false,true);}catch(UnsupportedOperationException ignored){}
     }
-    public void close()throws IOException{port.close();}
+    public void close()throws IOException{
+        try{port.close();}finally{connection.close();}
+    }
 }

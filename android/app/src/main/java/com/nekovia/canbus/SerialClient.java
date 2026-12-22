@@ -7,28 +7,42 @@ final class SerialClient {
     interface Progress { void accept(int value); }
     interface Link extends AutoCloseable {
         void send(String line) throws IOException;
+        // A complete LF-terminated line, or null once the deadline expires. Never a fragment.
         String readLine(long deadlineNs) throws IOException;
         void clear() throws IOException;
         void close() throws IOException;
     }
     final Link link;
+    // Protocol state is mutated only by the serial executor; learning status is also read by the UI.
+    private boolean needsHello;
+    private volatile boolean learningMayBeActive;
+    boolean mayBeLearning(){return learningMayBeActive;}
     SerialClient(Link link){this.link=link;}
     private String await(Match match,int timeoutMs) throws IOException {
         long end=System.nanoTime()+timeoutMs*1000000L;
         while(System.nanoTime()<end){
-            String line=link.readLine(end);
+            String line;
+            try{line=link.readLine(end);}
+            catch(IOException e){needsHello=true;throw e;}
             if(line==null)break;
             if(line.startsWith("ERR "))throw new IOException(line);
             if(match.test(line))return line;
         }
-        throw new IOException("Нет ответа адаптера");
+        needsHello=true;
+        throw new IOException("Нет полного ответа адаптера. Проверьте USB и переподключите адаптер.");
+    }
+    private void send(String input)throws IOException{
+        if(needsHello)throw new IOException("Связь с адаптером потеряна. Переподключите адаптер.");
+        try{link.send(input);}catch(IOException e){needsHello=true;throw e;}
     }
     private String command(String input,Match match,int ms)throws IOException{
-        link.send(input);return await(match,ms);
+        send(input);return await(match,ms);
     }
     private void ok(String input)throws IOException{command(input,"OK"::equals,3000);}
     String hello()throws IOException {
+        needsHello=true;
         link.clear();
+        needsHello=false;
         return command("HELLO",s->s.startsWith("APP F103C8 ")||s.equals("BOOT F103C8 1"),4000);
     }
     String target() throws IOException {
@@ -50,7 +64,16 @@ final class SerialClient {
     String status() throws IOException {
         return command("STATUS",s->s.startsWith("CAN "),2000);
     }
-    void learn(boolean enabled)throws IOException {ok("KEY LEARN "+(enabled?"1":"0"));}
+    void learn(boolean enabled)throws IOException {
+        if(enabled)learningMayBeActive=true; // even if the acknowledgement is lost
+        ok("KEY LEARN "+(enabled?"1":"0"));
+        learningMayBeActive=enabled;
+    }
+    void stopLearningIfNeeded()throws IOException {
+        if(!learningMayBeActive)return;
+        if(needsHello&&!hello().startsWith("APP ")){learningMayBeActive=false;return;}
+        learn(false);
+    }
     int[] adc()throws IOException{
         String[] parts=command("KEY ADC",s->s.startsWith("ADC "),1500).split(" ");
         if(parts.length!=3)throw new IOException("Неверный ответ АЦП");
@@ -61,10 +84,12 @@ final class SerialClient {
         }catch(NumberFormatException ex){throw new IOException("Неверные данные АЦП",ex);}
     }
     KeyProfile getKeys()throws IOException {
-        link.send("KEY GET");
+        send("KEY GET");
         KeyProfile p=new KeyProfile();
+        boolean headerRead=false;
         try {
             String[] h=await(s->s.startsWith("CFG "),3000).split(" ");
+            headerRead=true;
             if(h.length!=6||!h[1].equals("1"))throw new IOException("Несовместимая схема настроек");
             p.mask=Integer.parseInt(h[2]);p.debounce=Integer.parseInt(h[3]);
             p.hold=Integer.parseInt(h[4]);p.repeat=Integer.parseInt(h[5]);
@@ -80,10 +105,16 @@ final class SerialClient {
             }
             await("OK GET"::equals,3000);p.validate();
             return p;
-        }catch(IllegalArgumentException ex){throw new IOException("Некорректные настройки адаптера",ex);}
+        }catch(IllegalArgumentException ex){
+            needsHello=true;throw new IOException("Некорректные настройки адаптера",ex);
+        }catch(IOException ex){
+            // A malformed/incomplete multi-line response may still have queued rows.
+            if(headerRead||!"ERR COMMAND".equals(ex.getMessage()))needsHello=true;
+            throw ex;
+        }
     }
     void saveKeys(KeyProfile p)throws IOException{
-        p.validate();ok("KEY BEGIN");
+        p.validate();learningMayBeActive=true;ok("KEY BEGIN");
         try {
             ok(String.format(Locale.US,"KEY GLOBAL %d %d %d %d",p.mask,p.debounce,p.hold,p.repeat));
             for(int i=0;i<KeyProfile.COUNT;i++){
@@ -91,8 +122,9 @@ final class SerialClient {
                 ok(String.format(Locale.US,"KEY SET %d %d %d %d %d %d",i,k.channel,k.code,k.center,k.tolerance,k.repeat));
             }
             command("KEY SAVE","OK SAVE"::equals,5000);
+            learningMayBeActive=false;
         }catch(IOException ex){
-            try{ok("KEY CANCEL");}catch(IOException ignored){}
+            try{ok("KEY CANCEL");learningMayBeActive=false;}catch(IOException ignored){}
             throw ex;
         }
     }
@@ -108,6 +140,7 @@ final class SerialClient {
             if(actual==null&&(!confirmLegacy||!legacyAllowed(before,firmware)))
                 throw new IOException("Старая прошивка без ID: подтвердите исходный профиль для миграции");
             command("BOOT F103C8","OK RESET"::equals,4000);
+            learningMayBeActive=false;
             Thread.sleep(500);
             if(!hello().equals("BOOT F103C8 1"))throw new IOException("Не удалось войти в загрузчик");
         }else if(!confirmLegacy||!legacyAllowed(before,firmware)){
@@ -125,10 +158,14 @@ final class SerialClient {
             progress.accept((offset+n)*95/firmware.data.length);
         }
         command("END","OK"::equals,10000);
+        progress.accept(96);
         command("RUN","OK"::equals,4000);
+        progress.accept(97);
         Thread.sleep(3000);
+        progress.accept(98);
         String result=hello();
         if(!result.startsWith("APP F103C8 "))throw new IOException("Запись проверена, но приложение не запустилось");
+        progress.accept(99);
         requireProfile(firmware);
         progress.accept(100);return result;
     }
