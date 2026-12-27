@@ -5,7 +5,7 @@
 #include "key_config.h"
 #include "key_store.h"
 #include "target_profile.h"
-#define FW_VERSION "0.3.2"
+#define FW_VERSION "0.3.3"
 static const volatile NekoviaProfileIdentity targetIdentity={NEKOVIA_PROFILE_MAGIC,NEKOVIA_PROFILE_ID};
 
 static CAN_HandleTypeDef canHandle;
@@ -30,7 +30,7 @@ static void key(uint8_t code, uint8_t state) {
 }
 
 static int fil3=1;
-static byte pv[2]={0,0};
+static byte pv[3]={0,0,0};
 static byte canButton[6]={0x2e,0x20,2,0,0,0};
 static byte externalTemp[12]={0x2e,0x29,8};
 static void ledON(){digitalWrite(PC13,LOW);}
