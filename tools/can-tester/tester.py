@@ -12,7 +12,7 @@ import serial
 from serial.tools import list_ports
 
 root=tk.Tk()
-root.title("Nekovia CAN Tester v0.1.3 — bench only")
+root.title("Nekovia CAN Tester v0.1.4 — bench only")
 root.geometry("850x720")
 bus=uart=timer=auto=active=None
 bar=ttk.Frame(root); bar.pack(fill="x",padx=10,pady=8)
@@ -20,11 +20,12 @@ rate=tk.StringVar(value="125000")
 ttk.Combobox(bar,textvariable=rate,values=["125000","250000","500000"],width=9,state="readonly").pack(side="left")
 log=tk.Text(root,height=16,state="disabled")
 def write(s):
-    log.configure(state="normal"); log.insert("end",time.strftime("%H:%M:%S ")+s+"\n"); log.see("end"); log.configure(state="disabled")
-def connect():
+    log.configure(state="normal"); log.insert("end",time.strftime("%H:%M:%S")+f".{int(time.time()*1000)%1000:03d} "+s+"\n"); log.see("end"); log.configure(state="disabled")
+def connect(confirmed=False):
     global bus
     if bus: return
-    if not messagebox.askyesno("Стенд","Подтвердите подключение только к отдельному стенду, не к автомобилю."): return
+    if 'firmware_busy' in globals() and firmware_busy(): return
+    if not confirmed and not messagebox.askyesno("Стенд","Подтвердите подключение только к отдельному стенду, не к автомобилю."): return
     try:
         bus=can.Bus(interface="gs_usb",channel=0,bitrate=int(rate.get())); write("CAN connected")
     except Exception as e: write(str(e))
@@ -60,7 +61,13 @@ def stop():
 def disconnect():
     global bus
     stop()
-    if bus: bus.shutdown(); bus=None; write("CAN disconnected")
+    was_connected=bus is not None
+    if bus:
+        old=bus; bus=None
+        try: old.shutdown()
+        except Exception as e: write(str(e))
+        write("CAN disconnected")
+    return was_connected
 ttk.Button(bar,text="Подключить CAN",command=connect).pack(side="left")
 ttk.Button(bar,text="Отключить",command=disconnect).pack(side="left")
 keys=ttk.LabelFrame(root,text="Кнопки: удерживайте мышью"); keys.pack(fill="x",padx=10,pady=5)
@@ -141,7 +148,7 @@ def close():
     if uart: uart.close()
     root.destroy()
 from firmware_ui import add_firmware_panel
-firmware_busy=add_firmware_panel(root,log,write,disconnect,lambda: uart is not None,lambda: port.get())
+firmware_busy=add_firmware_panel(root,log,write,disconnect,lambda: uart is not None,lambda: port.get(),lambda: connect(True))
 def safe_close():
     if firmware_busy(): return
     close()
