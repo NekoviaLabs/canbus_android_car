@@ -5,7 +5,7 @@
 #include "key_config.h"
 #include "key_store.h"
 #include "target_profile.h"
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.3.0-BENCH"
 static const volatile NekoviaProfileIdentity targetIdentity={NEKOVIA_PROFILE_MAGIC,NEKOVIA_PROFILE_ID};
 
 static CAN_HandleTypeDef canHandle;
@@ -87,7 +87,7 @@ static bool initCan() {
     if (pclk % (125000u * 16u)) return false;
     canHandle.Instance = CAN1;
     canHandle.Init.Prescaler = pclk / (125000u * 16u);
-    canHandle.Init.Mode = CAN_MODE_SILENT; // no ACK or dominant transmission
+    canHandle.Init.Mode = CAN_MODE_NORMAL; // BENCH ONLY
     canHandle.Init.SyncJumpWidth = CAN_SJW_1TQ;
     canHandle.Init.TimeSeg1 = CAN_BS1_13TQ;
     canHandle.Init.TimeSeg2 = CAN_BS2_2TQ;
@@ -270,8 +270,36 @@ void setup() {
     digitalWrite(PC13,canReady ? LOW : HIGH);
     Serial1.println("READY APP F103C8 " FW_VERSION);
 }
+static void benchSend(uint16_t id, uint8_t *data, uint8_t len) {
+    CAN_TxHeaderTypeDef h{};
+    h.StdId=id; h.IDE=CAN_ID_STD; h.RTR=CAN_RTR_DATA; h.DLC=len;
+    uint32_t mailbox;
+    bool ok=canReady && HAL_CAN_GetTxMailboxesFreeLevel(&canHandle) && HAL_CAN_AddTxMessage(&canHandle,&h,data,&mailbox)==HAL_OK;
+    Serial1.print("BENCH CAN "); Serial1.print(id,HEX); Serial1.println(ok?" QUEUED":" BUSY/ERROR");
+}
+static void benchPoll() {
+    static uint32_t last=0;
+    static unsigned step=0;
+    uint32_t now=millis();
+    if(now-last<1000) return;
+    last=now;
+    uint8_t d[8]={};
+    if(step%4==0 || step%4==2) {
+        d[1]=0x10; d[3]=(step%4==0)?0x80:0x7e;
+        benchSend(0x3c8,d,8); key(step%4==0?1:2,1);
+    } else {
+        benchSend(0x3c8,d,8); key(0,0);
+    }
+    uint8_t t[8]={0,0,(uint8_t)(60+step%11)};
+    benchSend(0x558,t,8);
+    tempFrame[8]=t[2]-40; sendFrame(tempFrame);
+    uint8_t k[8]={}; benchSend(0x4ac,k,8);
+    digitalWrite(PC13,step%2?HIGH:LOW);
+    Serial1.println("BENCH HU TX");
+    ++step;
+}
 void loop() {
-    pollUsb(); pollCan(); pollAnalog();
+    pollUsb(); benchPoll();
     // Receive-only count; do not interpret unknown head unit commands.
     for (unsigned i=0; i<32 && Serial2.available(); ++i) { Serial2.read(); ++rxHeadBytes; }
 }
