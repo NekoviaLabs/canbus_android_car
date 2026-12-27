@@ -5,7 +5,7 @@
 #include "key_config.h"
 #include "key_store.h"
 #include "target_profile.h"
-#define FW_VERSION "0.3.1"
+#define FW_VERSION "0.3.4"
 static const volatile NekoviaProfileIdentity targetIdentity={NEKOVIA_PROFILE_MAGIC,NEKOVIA_PROFILE_ID};
 
 static CAN_HandleTypeDef canHandle;
@@ -99,7 +99,7 @@ static bool initCan() {
     if (pclk % (125000u * 16u)) return false;
     canHandle.Instance = CAN1;
     canHandle.Init.Prescaler = pclk / (125000u * 16u);
-    canHandle.Init.Mode = CAN_MODE_SILENT; // no ACK or dominant transmission
+    canHandle.Init.Mode = CAN_MODE_NORMAL; // isolated bench only
     canHandle.Init.SyncJumpWidth = CAN_SJW_1TQ;
     canHandle.Init.TimeSeg1 = CAN_BS1_13TQ;
     canHandle.Init.TimeSeg2 = CAN_BS2_2TQ;
@@ -251,7 +251,7 @@ static void handleUsb(const char *line) {
     else if (!strcmp(line,"BOOT F103C8")) requestBoot();
     else if (!strncmp(line,"KEY ",4)) handleKeyCommand(line);
     else if (!strcmp(line,"STATUS")) {
-        Serial1.print("CAN "); Serial1.print(canReady ? "SILENT" : "ERROR");
+        Serial1.print("CAN "); Serial1.print(canReady ? "NORMAL" : "ERROR");
         Serial1.print(" RX="); Serial1.print(framesReceived);
         Serial1.print(" SHORT="); Serial1.print(framesShort);
         Serial1.print(" ADC="); Serial1.print(adc[0]);
