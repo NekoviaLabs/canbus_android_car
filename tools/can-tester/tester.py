@@ -12,7 +12,7 @@ import serial
 from serial.tools import list_ports
 
 root=tk.Tk()
-root.title("Nekovia CAN Tester v0.1.5 — bench only")
+root.title("Nekovia CAN Tester v0.1.6 — bench only")
 root.geometry("850x720")
 bus=uart=timer=auto=active=None
 bar=ttk.Frame(root); bar.pack(fill="x",padx=10,pady=8)
@@ -30,6 +30,7 @@ def connect(confirmed=False):
         bus=can.Bus(interface="gs_usb",channel=0,bitrate=int(rate.get())); write("CAN connected")
     except Exception as e: write(str(e))
 def tx(i,d):
+    if 'firmware_busy' in globals() and firmware_busy(): raise RuntimeError('Firmware operation in progress')
     if bus is None: raise RuntimeError("Подключите CAN")
     bus.send(can.Message(arbitration_id=i,data=d,is_extended_id=False),timeout=.1)
     write(f'TX {i:03X} {bytes(d).hex(" ").upper()}')
@@ -177,7 +178,9 @@ def close():
     if uart: uart.close()
     root.destroy()
 from firmware_ui import add_firmware_panel
-firmware_busy=add_firmware_panel(root,log,write,disconnect,lambda: uart is not None,lambda: port.get(),lambda: connect(True))
+firmware_busy=add_firmware_panel(root,log,write,stop,lambda: uart is not None,lambda: port.get(),lambda: connect(True))
+from config_ui import open_config
+ttk.Button(bar,text='Настройки STM32',command=lambda:open_config(root,write,firmware_busy,lambda:port.get() if uart else None)).pack(side='left')
 def safe_close():
     if firmware_busy(): return
     close()
