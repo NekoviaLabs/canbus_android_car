@@ -63,6 +63,7 @@ def add_firmware_panel(root,log,write,disconnect,uart_busy,uart_port):
         p=com.get(); a=assets.get(selected.get())
         if not p or not a or uart_busy() and p==uart_port():return messagebox.showerror("Прошивка","Выберите файл и свободный COM загрузчика")
         if not messagebox.askyesno("Стенд","Установить "+a["name"]+"? Только на отключённом от автомобиля стенде. Разрешено понижение версии. Не отключайте USB."):return
+        recovery=messagebox.askyesno("Восстановление","Если модуль уже в BOOT v1: подтвердить исходный профиль 4C520001? Выбирайте Да только для этого адаптера.")
         disconnect()
         def job():
             package=fetch(a["browser_download_url"],200000)
@@ -73,7 +74,7 @@ def add_firmware_panel(root,log,write,disconnect,uart_busy,uart_port):
             if profile!=int(PAT.fullmatch(a["name"]).group(1),16):raise ValueError("Profile mismatch")
             with open_port(p) as ser:
                 time.sleep(.2)
-                result=update(ser,package,progress=lambda s:events.put(("log",s)))
+                result=update(ser,package,progress=lambda s:events.put(("log",s)),confirm_legacy="4C520001" if recovery else None)
             events.put(("log","Установка завершена: "+result))
         work(job)
     buttons=[ttk.Button(panel,text="GitHub: обновить список",command=load),ttk.Button(panel,text="COM обновить",command=refresh_ports),ttk.Button(panel,text="Версия STM32",command=info),ttk.Button(panel,text="Установить",command=flash)]
