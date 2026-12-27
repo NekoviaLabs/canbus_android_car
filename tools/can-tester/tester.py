@@ -12,8 +12,8 @@ import serial
 from serial.tools import list_ports
 
 root=tk.Tk()
-root.title("Nekovia CAN Tester v0.1.2 — bench only")
-root.geometry("780x620")
+root.title("Nekovia CAN Tester v0.1.3 — bench only")
+root.geometry("850x720")
 bus=uart=timer=auto=active=None
 bar=ttk.Frame(root); bar.pack(fill="x",padx=10,pady=8)
 rate=tk.StringVar(value="125000")
@@ -140,6 +140,11 @@ def close():
     disconnect()
     if uart: uart.close()
     root.destroy()
-root.protocol("WM_DELETE_WINDOW",close)
+from firmware_ui import add_firmware_panel
+firmware_busy=add_firmware_panel(root,log,write,disconnect,lambda: uart is not None,lambda: port.get())
+def safe_close():
+    if firmware_busy(): return
+    close()
+root.protocol("WM_DELETE_WINDOW",safe_close)
 root.bind("<Unmap>",lambda e: stop() if e.widget==root else None)
 root.after(50,poll); root.mainloop()
