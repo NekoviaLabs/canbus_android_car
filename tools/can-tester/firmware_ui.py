@@ -65,7 +65,8 @@ def add_firmware_panel(root,log,write,disconnect,uart_busy,uart_port,restore_can
         if not p or not a or uart_busy() and p==uart_port():return messagebox.showerror("Прошивка","Выберите файл и свободный COM загрузчика")
         if not messagebox.askyesno("Стенд","Установить "+a["name"]+"? Только на отключённом от автомобиля стенде. Разрешено понижение версии. Не отключайте USB."):return
         recovery=messagebox.askyesno("Восстановление","Если модуль уже в BOOT v1: подтвердить исходный профиль 4C520001? Выбирайте Да только для этого адаптера.")
-        resume=disconnect()
+        disconnect()
+        resume=False
         def job():
             package=fetch(a["browser_download_url"],200000)
             if len(package)!=a["size"]:raise ValueError("Size mismatch")
