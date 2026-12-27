@@ -5,12 +5,14 @@
 #include "key_config.h"
 #include "key_store.h"
 #include "target_profile.h"
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.3.1"
 static const volatile NekoviaProfileIdentity targetIdentity={NEKOVIA_PROFILE_MAGIC,NEKOVIA_PROFILE_ID};
 
 static CAN_HandleTypeDef canHandle;
 static bool canReady;
 static bool canKeyActive;
+static uint8_t activeCode, activeState;
+static uint32_t lastCanKey, nextCanRepeat;
 static uint8_t tempFrame[12] = {0x2e,0x29,8};
 static bool tempSent;
 static uint32_t framesReceived, framesShort, rxHeadBytes;
@@ -32,6 +34,16 @@ static void releaseCanKey() {
     if (canKeyActive) key(0,0);
     canKeyActive = false;
 }
+static void canPress(uint8_t code, uint8_t state) {
+    uint32_t now=millis();
+    if (!canKeyActive || activeCode!=code || activeState!=state) {
+        releaseCanKey(); key(code,state); if(state==0x20) key(code,0x30);
+        canKeyActive=true; activeCode=code; activeState=state; nextCanRepeat=now+300;
+    } else if ((code==1 || code==2) && (int32_t)(now-nextCanRepeat)>=0) {
+        key(code,state); nextCanRepeat=now+100;
+    }
+    lastCanKey=now;
+}
 static void handleCan(uint32_t id, const uint8_t *d, uint32_t n) {
     if (id == 0x4ac) {
         if (n < 7) { ++framesShort; return; }
@@ -43,10 +55,10 @@ static void handleCan(uint32_t id, const uint8_t *d, uint32_t n) {
             uint8_t code = value + offsets[i];
             switch (value) {
                 case 1: case 4: case 0x10: case 0x40:
-                    key(code,0x10); canKeyActive = true; break;
+                    canPress(code,0x10); break;
                 case 2: case 8: case 0x20: case 0x80:
                     code -= value / 2;
-                    key(code,0x20); key(code,0x30); canKeyActive = true; break;
+                    canPress(code,0x20); break;
                 default: break;
             }
             return;
@@ -57,8 +69,8 @@ static void handleCan(uint32_t id, const uint8_t *d, uint32_t n) {
         if (d[1] == 0) releaseCanKey();
         else if (d[1] == 0x10) {
             if (n < 4) { ++framesShort; return; }
-            if (d[3] == 0x80) { key(1,1); canKeyActive = true; }
-            else if (d[3] == 0x7e) { key(2,1); canKeyActive = true; }
+            if (d[3] == 0x80) { canPress(1,1); }
+            else if (d[3] == 0x7e) { canPress(2,1); }
         }
         // The original unreachable Data[5] block is archived, not enabled
         // until its meaning and interaction with the release frame are tested.
@@ -271,7 +283,9 @@ void setup() {
     Serial1.println("READY APP F103C8 " FW_VERSION);
 }
 void loop() {
-    pollUsb(); pollCan(); pollAnalog();
+    pollUsb(); pollCan();
+    if (canKeyActive && millis()-lastCanKey>=150u) releaseCanKey();
+    pollAnalog();
     // Receive-only count; do not interpret unknown head unit commands.
     for (unsigned i=0; i<32 && Serial2.available(); ++i) { Serial2.read(); ++rxHeadBytes; }
 }
