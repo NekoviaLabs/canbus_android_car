@@ -1,0 +1,30 @@
+name: Firmware beta.6
+on:
+  push:
+    branches: [legacy-bench]
+    paths: [.github/workflows/firmware-beta6.yml]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - run: gcc -Wall -Wextra -Werror -Iinclude tests/test_codec.c -o /tmp/test_codec && /tmp/test_codec
+      - run: g++ -std=c++11 -Wall -Wextra -Werror -Iinclude tests/test_keys.cpp -o /tmp/test_keys && /tmp/test_keys
+      - run: pio run -e bootloader -e app
+      - run: python tools/release_assets.py --boot .pio/build/bootloader/firmware.bin --app .pio/build/app/firmware.bin --source src/main.cpp --out dist
+      - name: Publish firmware only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fw=(dist/Nekovia-CANBUS-F103C8-*-0.3.2.canfw)
+          test "${#fw[@]}" -ge 1
+          gh release create v0.2.0-beta.6 "${fw[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "Nekovia CANBUS v0.2.0-beta.6" --notes "Firmware 0.3.2 only. Legacy CAN translation, NORMAL mode, original array bounds defect retained. Analog polling disabled for isolation. Bench testing only; hardware validation pending. Existing Android app can select compatible firmware."
