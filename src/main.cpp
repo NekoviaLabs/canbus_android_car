@@ -5,14 +5,14 @@
 #include "key_config.h"
 #include "key_store.h"
 #include "target_profile.h"
-#define FW_VERSION "0.3.0"
+#define FW_VERSION "0.3.2"
 static const volatile NekoviaProfileIdentity targetIdentity={NEKOVIA_PROFILE_MAGIC,NEKOVIA_PROFILE_ID};
 
 static CAN_HandleTypeDef canHandle;
 static bool canReady;
-static bool canKeyActive;
-static uint8_t tempFrame[12] = {0x2e,0x29,8};
-static bool tempSent;
+
+
+
 static uint32_t framesReceived, framesShort, rxHeadBytes;
 static char usbLine[96];
 static unsigned usbLen;
@@ -28,48 +28,254 @@ static void key(uint8_t code, uint8_t state) {
     uint8_t frame[] = {0x2e,0x20,2,code,state,0};
     sendFrame(frame);
 }
-static void releaseCanKey() {
-    if (canKeyActive) key(0,0);
-    canKeyActive = false;
-}
-static void handleCan(uint32_t id, const uint8_t *d, uint32_t n) {
-    if (id == 0x4ac) {
-        if (n < 7) { ++framesShort; return; }
-        static const uint8_t indexes[] = {1,5,4,3,2,0,6};
-        static const uint8_t offsets[] = {0x10,0x11,0x12,0x16,0x17,0x18,0x28};
-        for (unsigned i = 0; i < sizeof(indexes); ++i) {
-            uint8_t value = d[indexes[i]];
-            if (!value) continue;
-            uint8_t code = value + offsets[i];
-            switch (value) {
-                case 1: case 4: case 0x10: case 0x40:
-                    key(code,0x10); canKeyActive = true; break;
-                case 2: case 8: case 0x20: case 0x80:
-                    code -= value / 2;
-                    key(code,0x20); key(code,0x30); canKeyActive = true; break;
-                default: break;
-            }
-            return;
+
+static int fil3=1;
+static byte pv[2]={0,0};
+static byte canButton[6]={0x2e,0x20,2,0,0,0};
+static byte externalTemp[12]={0x2e,0x29,8};
+static void ledON(){digitalWrite(PC13,LOW);}
+static void ledOFF(){digitalWrite(PC13,HIGH);}
+static void crc_send(byte *p){sendFrame(p);}
+static void handleCan(uint32_t id,const uint8_t *d,uint32_t n){
+    (void)n;
+    switch (id) {
+      case 0x4AC: ledON();
+
+        if ((d[1])!=0){
+          pv[1]=(d[1]);
+          pv[2]=(d[1])+0x10;
+          
+        }else if ((d[5])!=0){
+          pv[1]=(d[5]);
+          pv[2]=(d[5])+0x11;
+
+        }else if ((d[4])!=0){
+          pv[1]=(d[4]);
+          pv[2]=(d[4])+0x12;
+
+        }else if ((d[3])!=0){
+          pv[1]=(d[3]);
+          pv[2]=(d[3])+0x16;
+
+        }else if ((d[2])!=0){
+          pv[1]=(d[2]);
+          pv[2]=(d[2])+0x17;
+          
+        }else if ((d[0])!=0){
+          pv[1]=(d[0]);
+          pv[2]=(d[0])+0x18;
+
+        }else if ((d[6])!=0){
+          pv[1]=(d[6]);
+          pv[2]=(d[6])+0x28;
+          
+        }else{
+          pv[1]=0x00;
+            if (fil3!=1){
+            canButton[3] = 0;
+            canButton[4] = 0;
+            crc_send(canButton);
+            ledOFF();
+            fil3=1;}break;
         }
-        releaseCanKey();
-    } else if (id == 0x3c8) {
-        if (n < 2) { ++framesShort; return; }
-        if (d[1] == 0) releaseCanKey();
-        else if (d[1] == 0x10) {
-            if (n < 4) { ++framesShort; return; }
-            if (d[3] == 0x80) { key(1,1); canKeyActive = true; }
-            else if (d[3] == 0x7e) { key(2,1); canKeyActive = true; }
-        }
-        // The original unreachable Data[5] block is archived, not enabled
-        // until its meaning and interaction with the release frame are tested.
-    } else if (id == 0x558) {
-        if (n < 3) { ++framesShort; return; }
-        uint8_t encoded = static_cast<uint8_t>(static_cast<int>(d[2]) - 40);
-        if (!tempSent || tempFrame[8] != encoded) {
-            tempFrame[8] = encoded; tempSent = true;
-            sendFrame(tempFrame);
-        }
+        switch (pv[1]){
+        case 0x01:
+          canButton[3] = pv[2];
+          canButton[4] = (0x10);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x02:
+          canButton[3] = pv[2]-0x01;
+          canButton[4] = (0x20);
+           crc_send(canButton);
+          canButton[4] = (0x30);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+         case 0x04:
+          canButton[3] = pv[2];
+          canButton[4] = (0x10);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x08:
+          canButton[3] = pv[2]-0x04;
+          canButton[4] = (0x20);
+           crc_send(canButton);
+          canButton[4] = (0x30);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x10:
+          canButton[3] = pv[2];
+          canButton[4] = (0x10);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x20:
+          canButton[3] = pv[2]-0x10;
+          canButton[4] = (0x20);
+           crc_send(canButton);
+          canButton[4] = (0x30);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+         case 0x40:
+          canButton[3] = pv[2];
+          canButton[4] = (0x10);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x80:
+          canButton[3] = pv[2]-0x40;
+          canButton[4] = (0x20);
+            crc_send(canButton);
+          canButton[4] = (0x30);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+ /*       case 0x00:
+            if (fil3!=1){
+            canButton[3] = 0;
+            canButton[4] = 0;
+            crc_send(canButton);
+            ledOFF();
+            fil3=1;}break;*/}break;
+
+      case 0x3c8: ledON();
+       switch (d[1]){
+        case 0x10:
+        if (d[3] == 0x80){
+          canButton[3] = (0x01);
+          canButton[4] = (0x01);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();}
+          
+          if (d[3] == 0x7e){
+          canButton[3] = (0x02);
+          canButton[4] = (0x01);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();}
+          break;
+        
+        case 0x00:
+            if (fil3!=1){
+            canButton[3] = 0;
+            canButton[4] = 0;
+            crc_send(canButton);
+            ledOFF();
+            fil3=1;}break;
+
+             }break;
+        switch (d[5]){
+        case 0x01:
+          canButton[3] = (d[5])+0x10;
+          canButton[4] = (0x10);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x02:
+          canButton[3] = (d[5])+0x10;
+          canButton[4] = (0x20);
+           crc_send(canButton);
+          canButton[4] = (0x30);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+         case 0x04:
+          canButton[3] = (d[5])+0x10;
+          canButton[4] = (0x10);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x08:
+          canButton[3] = (d[5])+0x10;
+          canButton[4] = (0x20);
+           crc_send(canButton);
+          canButton[4] = (0x30);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x10:
+          canButton[3] = (d[5])+0x10;
+          canButton[4] = (0x10);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x20:
+          canButton[3] = (d[5])+0x10;
+          canButton[4] = (0x20);
+           crc_send(canButton);
+          canButton[4] = (0x30);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+         case 0x40:
+          canButton[3] = (d[5])+0x10;
+          canButton[4] = (0x10);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x80:
+          canButton[3] = (d[5])+0x10;
+          canButton[4] = (0x20);
+           crc_send(canButton);
+          canButton[4] = (0x30);
+          crc_send(canButton);
+          fil3=3;
+          ledOFF();
+          break;
+
+        case 0x00:
+            if (fil3!=1){
+            canButton[3] = 0;
+            canButton[4] = 0;
+            crc_send(canButton);
+            ledOFF();
+            fil3=1;}break;}break;
+
+        case 0x558: ledON(); //Внешняя температура
+      if (externalTemp[8]!=((d[2]) - 40)){
+        externalTemp[8] = ((d[2]) - 40);
+        crc_send(externalTemp);
+        ledOFF();} break;
+            
     }
+
+
 }
 static bool initCan() {
     __HAL_RCC_AFIO_CLK_ENABLE();
@@ -87,7 +293,7 @@ static bool initCan() {
     if (pclk % (125000u * 16u)) return false;
     canHandle.Instance = CAN1;
     canHandle.Init.Prescaler = pclk / (125000u * 16u);
-    canHandle.Init.Mode = CAN_MODE_SILENT; // no ACK or dominant transmission
+    canHandle.Init.Mode = CAN_MODE_NORMAL; // legacy bench only
     canHandle.Init.SyncJumpWidth = CAN_SJW_1TQ;
     canHandle.Init.TimeSeg1 = CAN_BS1_13TQ;
     canHandle.Init.TimeSeg2 = CAN_BS2_2TQ;
@@ -239,7 +445,7 @@ static void handleUsb(const char *line) {
     else if (!strcmp(line,"BOOT F103C8")) requestBoot();
     else if (!strncmp(line,"KEY ",4)) handleKeyCommand(line);
     else if (!strcmp(line,"STATUS")) {
-        Serial1.print("CAN "); Serial1.print(canReady ? "SILENT" : "ERROR");
+        Serial1.print("CAN "); Serial1.print(canReady ? "NORMAL" : "ERROR");
         Serial1.print(" RX="); Serial1.print(framesReceived);
         Serial1.print(" SHORT="); Serial1.print(framesShort);
         Serial1.print(" ADC="); Serial1.print(adc[0]);
@@ -271,7 +477,7 @@ void setup() {
     Serial1.println("READY APP F103C8 " FW_VERSION);
 }
 void loop() {
-    pollUsb(); pollCan(); pollAnalog();
+    pollUsb(); pollCan();
     // Receive-only count; do not interpret unknown head unit commands.
     for (unsigned i=0; i<32 && Serial2.available(); ++i) { Serial2.read(); ++rxHeadBytes; }
 }
