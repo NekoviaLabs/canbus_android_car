@@ -16,7 +16,7 @@ def fetch(url,limit):
     if len(data)>limit: raise ValueError("Download too large")
     return data
 
-def add_firmware_panel(root,log,write,disconnect,uart_busy,uart_port):
+def add_firmware_panel(root,log,write,disconnect,uart_busy,uart_port,restore_can):
     panel=ttk.LabelFrame(root,text="Прошивка STM32 через CH340 — 115200")
     panel.pack(fill="x",padx=10,pady=5,before=log)
     selected=tk.StringVar(); com=tk.StringVar(); status=tk.StringVar(value="Выберите COM загрузчика")
@@ -24,7 +24,7 @@ def add_firmware_panel(root,log,write,disconnect,uart_busy,uart_port):
     combo.grid(row=0,column=0,columnspan=3,sticky="ew")
     ports=ttk.Combobox(panel,textvariable=com,state="readonly",width=12)
     ports.grid(row=1,column=0,sticky="w")
-    assets={}; events=queue.Queue(); busy=False
+    assets={}; events=queue.Queue(); busy=False; resume=False
     def refresh_ports():
         ports["values"]=[p.device for p in list_ports.comports()]
     def work(fn):
@@ -60,11 +60,12 @@ def add_firmware_panel(root,log,write,disconnect,uart_busy,uart_port):
                 time.sleep(.2); events.put(("log",hello(ser)))
         work(job)
     def flash():
+        nonlocal resume
         p=com.get(); a=assets.get(selected.get())
         if not p or not a or uart_busy() and p==uart_port():return messagebox.showerror("Прошивка","Выберите файл и свободный COM загрузчика")
         if not messagebox.askyesno("Стенд","Установить "+a["name"]+"? Только на отключённом от автомобиля стенде. Разрешено понижение версии. Не отключайте USB."):return
         recovery=messagebox.askyesno("Восстановление","Если модуль уже в BOOT v1: подтвердить исходный профиль 4C520001? Выбирайте Да только для этого адаптера.")
-        disconnect()
+        resume=disconnect()
         def job():
             package=fetch(a["browser_download_url"],200000)
             if len(package)!=a["size"]:raise ValueError("Size mismatch")
@@ -81,7 +82,7 @@ def add_firmware_panel(root,log,write,disconnect,uart_busy,uart_port):
     buttons[0].grid(row=0,column=3); buttons[1].grid(row=1,column=1); buttons[2].grid(row=1,column=2); buttons[3].grid(row=1,column=3)
     ttk.Label(panel,textvariable=status).grid(row=2,column=0,columnspan=4,sticky="w")
     def poll():
-        nonlocal busy
+        nonlocal busy, resume
         while not events.empty():
             kind,value=events.get()
             if kind=="assets":
@@ -92,6 +93,9 @@ def add_firmware_panel(root,log,write,disconnect,uart_busy,uart_port):
             elif kind=="error":write(value); status.set("Ошибка: "+value); messagebox.showerror("Прошивка",value)
             elif kind=="done":
                 busy=False
+                if resume:
+                    resume=False
+                    restore_can()
                 for b in buttons:b.configure(state="normal")
         root.after(100,poll)
     refresh_ports(); root.after(100,poll)
