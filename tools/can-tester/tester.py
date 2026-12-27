@@ -12,7 +12,7 @@ import serial
 from serial.tools import list_ports
 
 root=tk.Tk()
-root.title("Nekovia CAN Tester v0.1.4 — bench only")
+root.title("Nekovia CAN Tester v0.1.5 — bench only")
 root.geometry("850x720")
 bus=uart=timer=auto=active=None
 bar=ttk.Frame(root); bar.pack(fill="x",padx=10,pady=8)
@@ -127,7 +127,36 @@ def uartopen():
     except Exception as e: write(str(e))
 ttk.Button(u,text="COM обновить",command=refresh).pack(side="left")
 ttk.Button(u,text="UART подключить / отключить",command=uartopen).pack(side="left")
-refresh(); log.pack(fill="both",expand=True,padx=10,pady=5)
+refresh()
+logbar=ttk.Frame(root); logbar.pack(fill="x",padx=10)
+def copy_log(all_text=False):
+    try:
+        value=log.get("1.0","end-1c") if all_text else log.get("sel.first","sel.last")
+    except tk.TclError:
+        value=log.get("1.0","end-1c")
+    if value:
+        root.clipboard_clear(); root.clipboard_append(value)
+    return "break"
+def clear_log():
+    log.configure(state="normal"); log.delete("1.0","end"); log.configure(state="disabled")
+ttk.Button(logbar,text="Копировать журнал",command=lambda:copy_log(True)).pack(side="left")
+ttk.Button(logbar,text="Очистить журнал",command=clear_log).pack(side="left")
+def select_log(event=None):
+    log.tag_add("sel","1.0","end-1c"); return "break"
+log.bind("<Control-c>",lambda e:copy_log())
+log.bind("<Control-Insert>",lambda e:copy_log())
+log.bind("<Control-a>",select_log)
+log.bind("<Button-1>",lambda e:log.focus_set(),add="+")
+menu=tk.Menu(log,tearoff=False)
+menu.add_command(label="Копировать",command=copy_log)
+menu.add_command(label="Копировать всё",command=lambda:copy_log(True))
+menu.add_command(label="Выделить всё",command=select_log)
+menu.add_command(label="Очистить",command=clear_log)
+def log_menu(event):
+    try: menu.tk_popup(event.x_root,event.y_root)
+    finally: menu.grab_release()
+log.bind("<Button-3>",log_menu)
+log.pack(fill="both",expand=True,padx=10,pady=5)
 def poll():
     global uart
     if bus:
